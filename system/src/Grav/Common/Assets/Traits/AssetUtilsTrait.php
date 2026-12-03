@@ -51,9 +51,10 @@ trait AssetUtilsTrait
      */
     public static function isRemoteLink($link)
     {
-        $base = Grav::instance()['uri']->rootUrl(true);
+        $base = rtrim(Grav::instance()['uri']->rootUrl(true), '/') . '/';
 
-        // Sanity check for local URLs with absolute URL's enabled
+        // Sanity check for local URLs with absolute URL's enabled. The root comes from the
+        // request Host, so it has to end on a path separator: `https://w` is not `https://www.google.com`.
         if (Utils::startsWith($link, $base)) {
             return false;
         }
@@ -140,6 +141,18 @@ trait AssetUtilsTrait
      */
     protected function fetchAssetContents(string $link, bool $local)
     {
+        // A local asset is only ever a stylesheet or script below the Grav root. The link is
+        // built from the asset URL, which a template may have assembled from stored values,
+        // and PHP resolves `..` lexically, even through folders that do not exist.
+        if ($local) {
+            $link = Utils::normalizePath($link);
+            $root = rtrim(Utils::normalizePath(GRAV_ROOT), '/') . '/';
+            $extension = strtolower(pathinfo($link, PATHINFO_EXTENSION));
+            if (!str_starts_with($link, $root) || !in_array($extension, ['css', 'js', 'mjs'], true)) {
+                return false;
+            }
+        }
+
         if ($this->fetch_command instanceof Closure) {
             $file = @$this->fetch_command->__invoke($link);
         } elseif ($local) {
@@ -174,10 +187,11 @@ trait AssetUtilsTrait
      */
     protected function moveImports($file)
     {
-        $string = '"(?:[^"\\\\\r\n]|\\\\(?:\r\n|.))*"|\'(?:[^\'\\\\\r\n]|\\\\(?:\r\n|.))*\'';
-        $regex = '~(' . $string . '|/\*.*?\*/)'
+        // Possessive runs, so a long string or comment costs PCRE no stack per character.
+        $string = '"(?:[^"\\\\\r\n]++|\\\\(?:\r\n|.))*+"|\'(?:[^\'\\\\\r\n]++|\\\\(?:\r\n|.))*+\'';
+        $regex = '~(' . $string . '|/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/)'
             . '|(@charset\s*(?:' . $string . ')\s*;)'
-            . '|(@import\s*(?:url\(\s*(?:' . $string . '|[^)"\'\s]*)\s*\)|' . $string . ')(?:' . $string . '|[^;{}"\'])*;)~is';
+            . '|(@import\s*(?:url\(\s*(?:' . $string . '|[^)"\'\s]*+)\s*\)|' . $string . ')(?:' . $string . '|[^;{}"\']++)*+;)~is';
 
         $charset = null;
         $imports = [];
@@ -221,6 +235,12 @@ trait AssetUtilsTrait
 
         foreach ($this->attributes as $key => $value) {
             if ($value === null) {
+                continue;
+            }
+
+            // `loading` is Grav's own option: async and defer render as boolean attributes, but
+            // inline only picks how the asset is output and is not an HTML attribute.
+            if ($key === 'loading' && $value === 'inline') {
                 continue;
             }
 
