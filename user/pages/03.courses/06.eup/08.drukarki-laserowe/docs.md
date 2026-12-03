@@ -6,7 +6,7 @@ title: 'Drukarki laserowe'
 
 ## Karta Pracy
 
-[Karta Pracy]()
+[Karta Pracy](karta-pracy-drukarki-laserowe.docx)
 
 
 
