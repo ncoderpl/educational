@@ -13,6 +13,7 @@ use Grav\Plugin\Api\Exceptions\NotFoundException;
 use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Response\ApiResponse;
 use Grav\Plugin\Api\Serializers\PackageSerializer;
+use Grav\Plugin\Api\Services\AdminModules;
 use Grav\Plugin\Api\Services\GpmService;
 use Grav\Plugin\Api\Services\ThumbnailService;
 use Psr\Http\Message\ResponseInterface;
@@ -127,6 +128,18 @@ class GpmController extends AbstractApiController
 
         // Where this plugin keeps its settings — see plugins() above.
         $data += $this->pluginSettingsTarget($slug, $request);
+
+        // The plugin's own admin page, when it has one besides these settings:
+        // the settings screen links to it from its header.
+        $definition = !isset($data['settings_route']) && !empty($data['enabled'])
+            ? $this->resolvePluginPageDefinition($slug, $this->getUser($request))
+            : null;
+        if ($definition) {
+            $data['admin_page'] = [
+                'route' => '/plugin/' . $slug,
+                'title' => $this->translateLabel((string) ($definition['title'] ?? $data['name'] ?? $slug)),
+            ];
+        }
 
         return $this->respondWithConditionalEtag($request, $data);
     }
@@ -1351,9 +1364,12 @@ class GpmController extends AbstractApiController
      * GET /gpm/plugins/{slug}/changelog - Get plugin CHANGELOG.md content.
      * GET /gpm/themes/{slug}/changelog
      *
-     * With `?available=true` this returns what an update would bring instead:
-     * the GPM feed's entries newer than the installed version, as one markdown
-     * document (see gravChangelog() for the core equivalent).
+     * An outdated package's own CHANGELOG.md stops at the installed version, so
+     * the GPM feed's entries for the newer releases go on top of it.
+     *
+     * With `?available=true` this returns only what an update would bring: the
+     * feed's entries newer than the installed version, as one markdown document
+     * (see gravChangelog() for the core equivalent).
      */
     public function changelog(ServerRequestInterface $request): ResponseInterface
     {
@@ -1370,13 +1386,25 @@ class GpmController extends AbstractApiController
         }
 
         $file = $path . '/CHANGELOG.md';
+        $content = file_exists($file) ? (string) file_get_contents($file) : '';
 
-        if (!file_exists($file)) {
+        // The feed is only a bonus here: when it can't be read (offline, no
+        // cache yet) the installed changelog is still served.
+        try {
+            $newer = $this->newerChangelogEntries($slug, $type);
+        } catch (\Throwable) {
+            $newer = [];
+        }
+        if ($newer) {
+            $content = rtrim($this->assembleChangelog($newer, dateLine: true) . "\n\n" . $content) . "\n";
+        }
+
+        if (trim($content) === '') {
             throw new NotFoundException("No changelog found for '{$slug}'.");
         }
 
         return ApiResponse::create([
-            'content' => file_get_contents($file),
+            'content' => $content,
         ]);
     }
 
@@ -1407,22 +1435,7 @@ class GpmController extends AbstractApiController
      */
     private function availableChangelog(string $slug, string $type): ResponseInterface
     {
-        $gpm = $this->getGpm();
-
-        $installed = $type === 'themes' ? $gpm->getInstalledTheme($slug) : $gpm->getInstalledPlugin($slug);
-        if (!$installed) {
-            throw new NotFoundException("Package '{$slug}' is not installed.");
-        }
-
-        $remote = $type === 'themes' ? $gpm->getRepositoryTheme($slug) : $gpm->getRepositoryPlugin($slug);
-        $installedVersion = (string) ($installed->version ?? '');
-
-        $changelog = [];
-        if ($remote && $installedVersion !== '' && !empty($remote->changelog)) {
-            $changelog = (array) $remote->getChangelog($installedVersion);
-        }
-
-        $content = $this->assembleChangelog($changelog);
+        $content = $this->assembleChangelog($this->newerChangelogEntries($slug, $type));
         if ($content === '') {
             throw new NotFoundException("No newer changelog entries found for '{$slug}'.");
         }
@@ -1433,24 +1446,51 @@ class GpmController extends AbstractApiController
     }
 
     /**
+     * The GPM feed's changelog entries (version => entry) newer than the
+     * installed version of a package, newest first.
+     *
+     * @return array<string, mixed>
+     */
+    private function newerChangelogEntries(string $slug, string $type): array
+    {
+        $gpm = $this->getGpm();
+
+        $installed = $type === 'themes' ? $gpm->getInstalledTheme($slug) : $gpm->getInstalledPlugin($slug);
+        if (!$installed) {
+            throw new NotFoundException("Package '{$slug}' is not installed.");
+        }
+
+        $remote = $type === 'themes' ? $gpm->getRepositoryTheme($slug) : $gpm->getRepositoryPlugin($slug);
+        $installedVersion = (string) ($installed->version ?? '');
+
+        if (!$remote || $installedVersion === '' || empty($remote->changelog)) {
+            return [];
+        }
+
+        return (array) $remote->getChangelog($installedVersion);
+    }
+
+    /**
      * Assemble feed changelog entries (version => entry) into one markdown doc,
-     * one `# v{version} ({date})` section per version.
+     * one `# v{version} ({date})` section per version. With $dateLine the date
+     * goes on its own `## {date}` line instead, the way CHANGELOG.md files
+     * write it.
      *
      * Each entry is either a markdown string or ['date' => ..., 'content' => markdown].
      *
      * @param array<string, mixed> $changelog
      */
-    private function assembleChangelog(array $changelog): string
+    private function assembleChangelog(array $changelog, bool $dateLine = false): string
     {
         $parts = [];
         foreach ($changelog as $version => $entry) {
-            $date = is_array($entry) ? ($entry['date'] ?? '') : '';
+            $date = is_array($entry) ? (string) ($entry['date'] ?? '') : '';
             $body = is_array($entry) ? ($entry['content'] ?? '') : $entry;
             $body = is_string($body) ? trim($body) : '';
 
             $heading = "# v{$version}";
             if ($date !== '') {
-                $heading .= " ({$date})";
+                $heading .= $dateLine ? "\n## {$date}" : " ({$date})";
             }
             $parts[] = "{$heading}\n\n{$body}";
         }
@@ -1548,7 +1588,7 @@ class GpmController extends AbstractApiController
     /**
      * The payload of GET /custom-fields, shared with GET /admin-next/boot.
      *
-     * @return array<string, array{slug: string, kind: string}>
+     * @return array<string, array{slug: string, kind: string, v: string|null}>
      */
     public function allCustomFieldsData(ServerRequestInterface $request): array
     {
@@ -1567,7 +1607,8 @@ class GpmController extends AbstractApiController
                 foreach ($fields as $fieldType => $label) {
                     // Provider kind lets admin-next fetch the script from the
                     // correct /gpm/{kind}/{slug}/field/{type} route.
-                    $allFields[$fieldType] = ['slug' => $slug, 'kind' => 'plugins'];
+                    // `v` versions the module URL (/admin-next/modules/...).
+                    $allFields[$fieldType] = ['slug' => $slug, 'kind' => 'plugins', 'v' => AdminModules::versionFor($this->grav, 'field', $slug, $fieldType)];
                 }
             }
         }
@@ -1577,7 +1618,7 @@ class GpmController extends AbstractApiController
             $fields = $this->discoverCustomFields($slug, 'themes');
             if ($fields) {
                 foreach ($fields as $fieldType => $label) {
-                    $allFields[$fieldType] = ['slug' => $slug, 'kind' => 'themes'];
+                    $allFields[$fieldType] = ['slug' => $slug, 'kind' => 'themes', 'v' => AdminModules::versionFor($this->grav, 'field', $slug, $fieldType, 'themes')];
                 }
             }
         }
@@ -1714,6 +1755,10 @@ class GpmController extends AbstractApiController
 
         // Does the plugin ship a page-level web component?
         $definition['has_custom_component'] = $this->hasPluginPageScript($slug);
+        // Versions its module URL (/admin-next/modules/plugins/{slug}/page).
+        $definition['v'] = $definition['has_custom_component']
+            ? AdminModules::versionFor($this->grav, 'page', $slug)
+            : null;
 
         // A page can say its settings live on itself, at a hash route inside
         // its own screen — admin-next then sends /plugins/{slug} there rather
@@ -1883,6 +1928,84 @@ class GpmController extends AbstractApiController
         $file = $path . '/admin-next/reports/' . basename($reportId) . '.js';
 
         return $this->serveComponentScript($request, $file, "Report component '{$reportId}' not found for plugin '{$slug}'.");
+    }
+
+    /**
+     * GET /admin-next/modules/{plugins|themes}/{slug}/{type}[/{name}]?tag=&v=
+     *
+     * Serve an admin-next web component as a same-origin ES module that Admin2
+     * imports directly, so its Content-Security-Policy never has to allow
+     * `blob:` scripts. The line that tells the module its element tag
+     * (`window.__GRAV_PAGE_TAG = "grav-foo--page";` and so on) is put in front
+     * here instead of in the browser. The tag comes from the `tag` query value
+     * and must be a custom element name; it is written with json_encode.
+     *
+     * Public: these files are served by the webserver from
+     * `user/plugins/<slug>/admin-next/` anyway, so a token protects nothing.
+     * Page, widget, panel, modal and report modules still need the plugin to be
+     * enabled, as on the authenticated routes; field modules are served for a
+     * disabled plugin and for themes, as there.
+     *
+     * A `v` that matches the file's current mtime-size gets a year of caching;
+     * any other request is revalidated with the ETag.
+     */
+    public function moduleScript(ServerRequestInterface $request): ResponseInterface
+    {
+        $type = $this->getRouteParam($request, 'type');
+        $slug = $this->getRouteParam($request, 'slug');
+        $kind = str_contains($request->getUri()->getPath(), '/modules/themes/') ? 'themes' : 'plugins';
+
+        if (!isset(AdminModules::TYPES[$type]) || ($kind === 'themes' && $type !== 'field')) {
+            throw new NotFoundException("Unknown admin-next module type '{$type}'.");
+        }
+
+        $named = AdminModules::TYPES[$type]['named'];
+        $name = $named ? $this->getRouteParam($request, 'name') : null;
+        if ($named && ($name === null || !AdminModules::isValidName($name))) {
+            throw new ValidationException("Invalid module name.");
+        }
+
+        $query = $request->getQueryParams();
+        $tag = is_string($query['tag'] ?? null) ? $query['tag'] : '';
+        if (!AdminModules::isValidTag($tag)) {
+            throw new ValidationException("The 'tag' parameter must be a custom element name, such as grav-my-plugin--page.");
+        }
+
+        $path = $this->resolvePackagePath($slug, $kind);
+        if ($type !== 'field') {
+            $this->requireEnabledPlugin($slug);
+        }
+
+        $file = AdminModules::file($path, $type, $slug, $name);
+        $version = AdminModules::version($file);
+        if ($version === null) {
+            throw new NotFoundException("No admin-next {$type} module found for '{$slug}'.");
+        }
+
+        $etag = '"' . $version . '"';
+        $immutable = ($query['v'] ?? null) === $version;
+        $headers = [
+            'Content-Type' => 'text/javascript; charset=utf-8',
+            'X-Content-Type-Options' => 'nosniff',
+            // The URL changes whenever the file does (v), so a matching v is
+            // safe to keep for a year. Without one, store but revalidate.
+            'Cache-Control' => $immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
+            'ETag' => $etag,
+        ];
+        if ($immutable) {
+            // Replaces the long-past Expires that PHP's session start sends.
+            $headers['Expires'] = gmdate('D, d M Y H:i:s', time() + 31536000) . ' GMT';
+        }
+
+        if ($this->etagMatches($request->getHeaderLine('If-None-Match'), $etag)) {
+            return new \Grav\Framework\Psr7\Response(304, $headers, '');
+        }
+
+        return new \Grav\Framework\Psr7\Response(
+            200,
+            $headers,
+            AdminModules::prelude($type, $tag) . file_get_contents($file),
+        );
     }
 
     /**

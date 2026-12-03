@@ -10,9 +10,13 @@ use Grav\Common\Data\Validation;
 use Grav\Common\Grav;
 use Grav\Common\Page\Interfaces\PageInterface;
 use Grav\Common\User\Interfaces\UserInterface;
+use Grav\Common\Utils;
 use Grav\Plugin\Api\Auth\JwtAuthenticator;
 use Grav\Plugin\Api\Demo\DemoManager;
+use Grav\Plugin\Api\Demo\DemoPolicy;
+use Grav\Plugin\Api\Exceptions\ApiException;
 use Grav\Plugin\Api\Exceptions\DemoModeException;
+use Grav\Plugin\Api\Middleware\DemoModeMiddleware;
 use Grav\Plugin\Api\Exceptions\ForbiddenException;
 use Grav\Plugin\Api\Exceptions\UnauthorizedException;
 use Grav\Plugin\Api\Exceptions\ValidationException;
@@ -76,7 +80,7 @@ abstract class AbstractApiController
         // distinguished correctly even though they share the /pages route prefix.
         // Enforced BEFORE the super-admin short-circuit because a demo account is
         // typically also super. Reads are never blocked (browsing stays open).
-        if ($this->isDemoUser($request) && $this->demoWriteBlocked($permission)) {
+        if ($this->isDemoUser($request) && $this->demoWriteBlocked($permission, $request)) {
             throw new DemoModeException();
         }
 
@@ -141,6 +145,111 @@ abstract class AbstractApiController
     {
         return $this->isSuperAdmin($this->getUser($request))
             && $this->scopeAllows($request, 'admin.super');
+    }
+
+    /**
+     * A non-super caller may only grant permissions it holds itself.
+     *
+     * Holding api.users.write lets an account manage other accounts and their
+     * `access` maps. Without this check the only limit was "not super", so a
+     * user manager could hand anyone (themselves included) api.gpm.write or
+     * api.config.write, which are super in all but name. Now every permission
+     * the new map grants has to resolve true for the caller, through their own
+     * map or their groups, and pass the API-key scope cap.
+     *
+     * Entries the target already has with the same value are skipped: Admin2
+     * sends the whole access map back on every save, so a manager can still
+     * edit an account that holds more than they do, and can take permissions
+     * away. Denials (false, 'no', null) never need checking. Super callers
+     * (within scope) skip the check entirely.
+     *
+     * @param array<mixed> $access  the access map being written
+     * @param mixed        $current the target's access map before the write
+     */
+    protected function assertCanGrantAccess(ServerRequestInterface $request, array $access, mixed $current = null): void
+    {
+        if ($this->isSuperWithinScope($request)) {
+            return;
+        }
+
+        $caller = $this->getUser($request);
+        $existing = is_array($current) ? Utils::arrayFlattenDotNotation($current) : [];
+
+        foreach (Utils::arrayFlattenDotNotation($access) as $permission => $value) {
+            $permission = (string) $permission;
+            if (!$this->accessValueGrants($value)) {
+                continue;
+            }
+            if ($this->alreadyGranted($existing, $permission, $value)) {
+                continue;
+            }
+            if (!$this->callerHoldsPermission($request, $caller, $permission)) {
+                throw new ForbiddenException(
+                    "You cannot grant '{$permission}': your own account does not hold that permission."
+                );
+            }
+        }
+    }
+
+    /**
+     * Whether the caller may grant $permission to an account: a super caller
+     * (within scope) may grant anything, anyone else only what they hold.
+     * The permissions blueprint uses this to mark which toggles Admin2 enables.
+     */
+    protected function canGrantPermission(ServerRequestInterface $request, string $permission): bool
+    {
+        return $this->isSuperWithinScope($request)
+            || $this->callerHoldsPermission($request, $this->getUser($request), $permission);
+    }
+
+    private function callerHoldsPermission(ServerRequestInterface $request, UserInterface $caller, string $permission): bool
+    {
+        return $this->hasPermission($caller, $permission) && $this->scopeAllows($request, $permission);
+    }
+
+    /**
+     * Whether an access-map value grants something. Anything that isn't an
+     * explicit denial counts, including Grav's compact action strings
+     * ('crud', '-c+r'), since those grant child actions.
+     */
+    private function accessValueGrants(mixed $value): bool
+    {
+        if ($value === null || $value === '' || is_array($value)) {
+            return false;
+        }
+
+        // Same denial values as Utils::isNegative().
+        return !in_array($value, [false, 0, '0', 'no', 'off', 'false'], true);
+    }
+
+    /**
+     * Whether the account's own access map already grants $permission with
+     * $value. Walks up to parent keys, because Admin2 expands a blanket grant
+     * (`api.pages: true`) into its children when one of them is edited.
+     *
+     * @param array<string, mixed> $existing flattened access map
+     */
+    private function alreadyGranted(array $existing, string $permission, mixed $value): bool
+    {
+        if (array_key_exists($permission, $existing)) {
+            return $existing[$permission] === $value
+                || (Utils::isPositive($existing[$permission]) && Utils::isPositive($value));
+        }
+
+        // A parent's blanket grant covers plain boolean children only, not a
+        // compact action string, which may grant more than the parent did.
+        if (!Utils::isPositive($value)) {
+            return false;
+        }
+        $key = $permission;
+        while (($pos = strrpos($key, '.')) !== false) {
+            $key = substr($key, 0, $pos);
+            if (array_key_exists($key, $existing)) {
+                return Utils::isPositive($existing[$key]);
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -221,19 +330,63 @@ abstract class AbstractApiController
     }
 
     /**
-     * Whether demo mode blocks the given permission. Read permissions (`*.read`)
-     * are always allowed so a demo account can browse everything; any other
-     * (mutating) permission is blocked unless it's in `plugins.api.demo.writable`.
-     * This is the single source of truth for the writable allowlist — the router
-     * middleware is only a coarse fail-closed backstop.
+     * Whether demo mode blocks the given permission. Reads (`*.read`, and any
+     * request that is not a POST, PUT, PATCH or DELETE) are always allowed so a
+     * demo account can browse everything.
+     *
+     * A write the router already matched against the demo grants carries the
+     * grant it was let through on (see DemoModeMiddleware), and that decision
+     * stands for the permission family it was made for: a PATCH on a page let
+     * through on `api.pages.update` satisfies this controller's coarser
+     * `api.pages.write`. A route the owner opened with `allow_routes` passes a
+     * plugin's own permission checks but none of the API's. Anything else
+     * needs the permission itself granted.
      */
-    protected function demoWriteBlocked(string $permission): bool
+    protected function demoWriteBlocked(string $permission, ?ServerRequestInterface $request = null): bool
     {
         if (str_ends_with($permission, '.read')) {
             return false;
         }
-        $writable = (array) $this->config->get('plugins.api.demo.writable', []);
+        // A GET is never a write, whatever permission it asks for: GET /me asks
+        // for api.access, and a demo account must still be able to sign in.
+        if ($request !== null && !DemoPolicy::isMutating($request->getMethod())) {
+            return false;
+        }
+
+        $grant = $request?->getAttribute(DemoModeMiddleware::ATTRIBUTE);
+        if ($grant === 'allow_routes' && !DemoPolicy::isCorePermission($permission)) {
+            return false;
+        }
+        if (is_string($grant) && self::permissionFamily($grant) === self::permissionFamily($permission)) {
+            return false;
+        }
+
+        $writable = DemoPolicy::expand((array) $this->config->get('plugins.api.demo.writable', []));
+
         return !in_array($permission, $writable, true);
+    }
+
+    /**
+     * Refuse a demo account's write unless $grant is granted. For the writes
+     * whose grant is only known once the body is read (a page batch).
+     */
+    protected function requireDemoGrant(ServerRequestInterface $request, string $grant): void
+    {
+        if (!$this->isDemoUser($request)) {
+            return;
+        }
+        $writable = DemoPolicy::expand((array) $this->config->get('plugins.api.demo.writable', []));
+        if ($grant === DemoPolicy::DENY || !in_array($grant, $writable, true)) {
+            throw new DemoModeException();
+        }
+    }
+
+    /** `api.pages.update` → `api.pages`. */
+    private static function permissionFamily(string $permission): string
+    {
+        $dot = strrpos($permission, '.');
+
+        return $dot === false ? $permission : substr($permission, 0, $dot);
     }
 
     /**
@@ -368,8 +521,18 @@ abstract class AbstractApiController
 
         // Super short-circuits inside requirePermission(), but only AFTER the
         // scope cap and demo lock — so route supers through it rather than
-        // returning early here.
+        // returning early here. Overriding a page's own deny is super
+        // authority too, so a scoped key on a super account only gets that
+        // when its scopes carry admin.super (isSuperWithinScope()).
+        // @scope-cap-exempt: routes into requirePermission(), which caps, and the
+        // page-deny override below is gated on isSuperWithinScope().
         if (!$page instanceof PageInterface || $this->isSuperAdmin($user)) {
+            if ($page instanceof PageInterface && !$this->isSuperWithinScope($request)
+                && $this->getPageAcl()->authorize($page, $user, $action) === false) {
+                throw new ForbiddenException(
+                    "Page permissions deny '{$action}' on this page."
+                );
+            }
             $this->requirePermission($request, $permission);
             return;
         }
@@ -394,7 +557,7 @@ abstract class AbstractApiController
             throw new ForbiddenException("API key is not authorized for: {$permission}");
         }
 
-        if ($this->isDemoUser($request) && $this->demoWriteBlocked($permission)) {
+        if ($this->isDemoUser($request) && $this->demoWriteBlocked($permission, $request)) {
             throw new DemoModeException();
         }
 
@@ -422,7 +585,7 @@ abstract class AbstractApiController
         string ...$actions,
     ): void {
         $user = $this->getUser($request);
-        if (!$page instanceof PageInterface || $this->isSuperAdmin($user)) {
+        if (!$page instanceof PageInterface || $this->isSuperWithinScope($request)) {
             return;
         }
 
@@ -441,25 +604,62 @@ abstract class AbstractApiController
 
     /**
      * The caller's effective per-page capabilities, for clients that need to
-     * show or hide edit/delete affordances. Keys are PageAcl::ACTIONS.
+     * show or hide edit/delete affordances. Keys are PageAcl::ACTIONS, plus
+     * `media` (whether the caller may change the page's media, see
+     * canChangePageMedia()) unless $withMedia is false.
      *
      * @return array<string, bool>
      */
-    protected function pageCapabilities(ServerRequestInterface $request, PageInterface $page): array
+    protected function pageCapabilities(ServerRequestInterface $request, PageInterface $page, bool $withMedia = true): array
+    {
+        $policy = $this->pageCapabilityPolicy($request);
+        if ($policy['fixed'] !== null) {
+            $capabilities = $policy['fixed'];
+        } else {
+            $capabilities = self::applyPageCapabilityMask(
+                $this->getPageAcl()->capabilities($page, $this->getUser($request), $policy['base']),
+                $policy['deny'],
+            );
+        }
+
+        if ($withMedia) {
+            $capabilities['media'] = $this->canChangePageMedia($request, $page);
+        }
+
+        return $capabilities;
+    }
+
+    /**
+     * Everything about the caller that goes into a page's capabilities except
+     * the page's own rules, worked out once so a listing can apply it to every
+     * row without asking the permission resolver again per page.
+     *
+     *   - fixed: the capabilities of every page, when page rules can't change
+     *     them (super admins, accounts without `api.access`); null otherwise
+     *   - base:  the account-wide fallback PageAcl uses where a page has no rule
+     *   - deny:  actions the credential can never perform, whatever a page
+     *            grants (API-key scope cap, demo grants)
+     *
+     * @return array{fixed: array<string, bool>|null, base: array<string, bool>, deny: list<string>}
+     */
+    protected function pageCapabilityPolicy(ServerRequestInterface $request): array
     {
         $user = $this->getUser($request);
 
         if ($this->isSuperWithinScope($request)) {
-            return array_fill_keys(PageAcl::ACTIONS, true);
+            return [
+                'fixed' => $this->demoCapPageActions($request, array_fill_keys(PageAcl::ACTIONS, true)),
+                'base' => [],
+                'deny' => [],
+            ];
         }
 
         if (!$this->hasPermission($user, 'api.access')) {
-            return array_fill_keys(PageAcl::ACTIONS, false);
+            return ['fixed' => array_fill_keys(PageAcl::ACTIONS, false), 'base' => [], 'deny' => []];
         }
 
         $read = $this->hasPermissionWithinScope($request, 'api.pages.read');
-        $write = $this->hasPermissionWithinScope($request, 'api.pages.write')
-            && !($this->isDemoUser($request) && $this->demoWriteBlocked('api.pages.write'));
+        $write = $this->hasPermissionWithinScope($request, 'api.pages.write');
 
         $base = [
             'create' => $write,
@@ -470,20 +670,183 @@ abstract class AbstractApiController
             'list' => $read,
         ];
 
-        $capabilities = $this->getPageAcl()->capabilities($page, $user, $base);
+        $deny = [];
 
         // A page grant never escapes the credential's own limits (see
         // authorizePageAction()), so cap writes the same way here — otherwise
         // the UI offers a Save button the server would reject.
-        if (!$this->scopeAllows($request, 'api.pages.write')
-            || ($this->isDemoUser($request) && $this->demoWriteBlocked('api.pages.write'))) {
-            foreach (['create', 'update', 'delete', 'publish'] as $action) {
-                $capabilities[$action] = false;
-            }
+        if (!$this->scopeAllows($request, 'api.pages.write')) {
+            array_push($deny, 'create', 'update', 'delete', 'publish');
         }
         if (!$this->scopeAllows($request, 'api.pages.read')) {
-            $capabilities['read'] = false;
-            $capabilities['list'] = false;
+            array_push($deny, 'read', 'list');
+        }
+
+        $demo = $this->demoCapPageActions($request, array_fill_keys(PageAcl::ACTIONS, true));
+        foreach ($demo as $action => $allowed) {
+            if (!$allowed) {
+                $deny[] = $action;
+            }
+        }
+
+        return ['fixed' => null, 'base' => $base, 'deny' => array_values(array_unique($deny))];
+    }
+
+    /**
+     * @param array<string, bool> $capabilities
+     * @param list<string> $deny
+     * @return array<string, bool>
+     */
+    protected static function applyPageCapabilityMask(array $capabilities, array $deny): array
+    {
+        foreach ($deny as $action) {
+            $capabilities[$action] = false;
+        }
+
+        return $capabilities;
+    }
+
+    /**
+     * Refuse a change to a page's own files (its media, or a file field that
+     * saves into its folder) unless the caller may update that page.
+     *
+     * The account's `api.media.write` decides whether it may touch media at
+     * all and is checked by the caller. This decides whether it may touch THIS
+     * page (getgrav/grav-plugin-admin2#209). A page whose rules deny `update`
+     * to the caller refuses it. A page with rules that grant the caller no
+     * `update` (only `rl`, say) needs the account's `api.pages.write`, the
+     * same verdict as its `permissions.update`. A page without any rules keeps
+     * the account permission alone, so a group that may change media but not
+     * page content keeps working there. Super admins pass, as everywhere.
+     */
+    protected function assertPageUpdatable(ServerRequestInterface $request, PageInterface $page): void
+    {
+        $refusal = $this->pageUpdateRefusal($request, $page);
+        if ($refusal !== null) {
+            throw new ForbiddenException($refusal);
+        }
+    }
+
+    /**
+     * Refuse a change to the page's media (upload, delete, metadata, or a file
+     * field that saves into its folder) unless the caller may manage it.
+     *
+     * The page's rules can grant media on its own (`media: true`, letter `m`,
+     * getgrav/grav-plugin-api#77); a block that says nothing about media falls
+     * back to its own `update` rule, so every existing permission block keeps
+     * its current meaning. The account still needs `api.media.write`, which the
+     * caller checks.
+     */
+    protected function assertPageMediaChangeable(ServerRequestInterface $request, PageInterface $page): void
+    {
+        $refusal = $this->pageUpdateRefusal($request, $page, 'media');
+        if ($refusal !== null) {
+            throw new ForbiddenException($refusal);
+        }
+    }
+
+    /**
+     * Whether $filename is one of the files that make up a page rather than
+     * its media: its Markdown, `frontmatter.yaml` or `media.json`, the names
+     * Grav's own Media leaves out of a page's media. Writing or deleting one
+     * changes the page (its frontmatter, its `permissions` block), so it never
+     * counts as a media change.
+     */
+    protected static function isPageContentFile(string $filename): bool
+    {
+        $name = strtolower(basename($filename));
+
+        return str_ends_with($name, '.md') || in_array($name, ['frontmatter.yaml', 'media.json'], true);
+    }
+
+    /**
+     * Why the caller may not change this page's own files, or null when they
+     * may. The one rule behind assertPageUpdatable(),
+     * assertPageMediaChangeable() and canChangePageMedia(), so the
+     * `permissions.media` flag can't drift from what a media write does.
+     *
+     * @param string $action `update` for the page's content, `media` for its
+     *                       files (which a rule may grant separately).
+     */
+    private function pageUpdateRefusal(ServerRequestInterface $request, PageInterface $page, string $action = 'update'): ?string
+    {
+        $user = $this->getUser($request);
+        if ($this->isSuperWithinScope($request)) {
+            return null;
+        }
+
+        $acl = $this->getPageAcl();
+        $verdict = $action === 'media'
+            ? $acl->authorizeMedia($page, $user)
+            : $acl->authorize($page, $user, 'update');
+        if ($verdict === false) {
+            // Name the rule that did the denying: an explicit `media: false`
+            // when the block has one, otherwise the `update` rule that media
+            // falls back to.
+            $denied = $action === 'media' && $acl->authorize($page, $user, 'media') === false
+                ? 'media'
+                : 'update';
+
+            return "Page permissions deny '{$denied}' on this page.";
+        }
+        // The same answer requirePermission($request, 'api.pages.write') gives:
+        // the key's scopes first, then super or the account permission. Read
+        // off the account alone, a key scoped to api.media.write borrowed the
+        // account's api.pages.write here.
+        // @scope-cap-exempt: the cap is the scopeAllows() conjunct on this same
+        // expression, so the super branch cannot be reached uncapped.
+        $mayWritePages = $this->scopeAllows($request, 'api.pages.write')
+            && ($this->isSuperAdmin($user) || $this->hasPermission($user, 'api.pages.write'));
+        if ($verdict === null && $acl->hasRules($page) && !$mayWritePages) {
+            return "Changing this page's media requires permission to update the page.";
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the caller may change this page's media: the `media` entry of a
+     * page's `permissions`, or that block's `update` rule where it says nothing
+     * about media (getgrav/grav-plugin-api#77). A super admin always may.
+     * Anyone else needs `api.media.write` and that verdict, the same two checks
+     * every media write makes (getgrav/grav-plugin-admin2#209).
+     */
+    protected function canChangePageMedia(ServerRequestInterface $request, PageInterface $page): bool
+    {
+        try {
+            $this->requirePermission($request, 'api.media.write');
+        } catch (ApiException) {
+            return false;
+        }
+
+        return $this->pageUpdateRefusal($request, $page, 'media') === null;
+    }
+
+    /**
+     * Cap a demo account's page actions at its demo grants, one action at a
+     * time, so the editor offers Save but not Delete when only `update` is
+     * granted. Applies to super users too: a demo account usually is one.
+     *
+     * @param array<string, bool> $capabilities
+     * @return array<string, bool>
+     */
+    private function demoCapPageActions(ServerRequestInterface $request, array $capabilities): array
+    {
+        if (!$this->isDemoUser($request)) {
+            return $capabilities;
+        }
+
+        $grants = DemoPolicy::expand((array) $this->config->get('plugins.api.demo.writable', []));
+        $needs = [
+            'create' => 'api.pages.create',
+            'update' => 'api.pages.update',
+            'publish' => 'api.pages.update',
+            'delete' => 'api.pages.delete',
+        ];
+        foreach ($needs as $action => $grant) {
+            if (!in_array($grant, $grants, true)) {
+                $capabilities[$action] = false;
+            }
         }
 
         return $capabilities;
@@ -1017,17 +1380,77 @@ abstract class AbstractApiController
      */
     protected function buildTokenPairPayload(JwtAuthenticator $jwt, UserInterface $user): array
     {
-        $accessToken = $jwt->generateAccessToken($user);
-        $refreshToken = $jwt->generateRefreshToken($user);
-        $expiresIn = (int) $this->config->get('plugins.api.auth.jwt_expiry', 3600);
+        return $this->buildTokenPair($jwt, $user) + ['user' => $this->buildUserProfile($user)];
+    }
 
+    /**
+     * Just the access and refresh tokens, without the profile envelope.
+     *
+     * @return array{access_token: string, refresh_token: string, token_type: string, expires_in: int}
+     */
+    protected function buildTokenPair(JwtAuthenticator $jwt, UserInterface $user): array
+    {
         return [
-            'access_token'  => $accessToken,
-            'refresh_token' => $refreshToken,
+            'access_token'  => $jwt->generateAccessToken($user),
+            'refresh_token' => $jwt->generateRefreshToken($user),
             'token_type'    => 'Bearer',
-            'expires_in'    => $expiresIn,
-            'user' => $this->buildUserProfile($user),
+            'expires_in'    => (int) $this->config->get('plugins.api.auth.jwt_expiry', 3600),
         ];
+    }
+
+    /**
+     * Sign an account out everywhere after its password changed. With the
+     * Login plugin (3.11.0 or later) this also signs out the account's other
+     * browsers and forgets its remember-me cookies; the cutoff that kills
+     * every API token issued before now is stamped either way. With
+     * `$keepCurrent` the browser session making the change, when it is this
+     * account's own, stays signed in. The caller saves the account.
+     */
+    protected function endOtherSessions(UserInterface $user, bool $keepCurrent): void
+    {
+        $login = isset($this->grav['login']) ? $this->grav['login'] : null;
+        if (is_object($login) && method_exists($login, 'endOtherSessions')) {
+            $login->endOtherSessions($user, $keepCurrent);
+            return;
+        }
+
+        $user->set('api_tokens_valid_after', time());
+    }
+
+    /**
+     * Hash a plain-text password an account still holds.
+     *
+     * An account written by hand (the Login plugin's "manual user creation") or
+     * brought in by a WordPress or Drupal import keeps its `password:` in plain
+     * text until its owner first signs in. Saving the account hashes and removes
+     * it, so do that as soon as the API is about to show the account instead of
+     * leaving it readable on disk until then. Accounts without one cost a couple
+     * of property reads. A failed save is logged and never breaks the response.
+     */
+    protected function hashPlainPassword(UserInterface $user): void
+    {
+        $plain = false;
+        foreach (['password', 'password1'] as $key) {
+            $value = $user->get($key);
+            if ($value !== null && $value !== '') {
+                $plain = true;
+                break;
+            }
+        }
+
+        if (!$plain || !$user->exists()) {
+            return;
+        }
+
+        try {
+            $user->save();
+        } catch (\Throwable $e) {
+            if (isset($this->grav['log'])) {
+                $this->grav['log']->warning(
+                    'api: could not hash the plain-text password of account "' . $user->username . '": ' . $e->getMessage()
+                );
+            }
+        }
     }
 
     /**
@@ -1040,6 +1463,10 @@ abstract class AbstractApiController
      */
     protected function buildUserProfile(UserInterface $user): array
     {
+        $this->hashPlainPassword($user);
+
+        // @scope-cap-exempt: describes the account for the client to display;
+        // it authorizes nothing, and every write re-checks through the cap.
         $isSuperAdmin = $this->isSuperAdmin($user);
         $resolvedAccess = $this->getPermissionResolver()->resolvedMap($user, $isSuperAdmin);
 
@@ -1071,7 +1498,10 @@ abstract class AbstractApiController
 
         return [
             'enabled' => $enabled,
-            'writable' => $enabled ? array_values((array) $this->config->get('plugins.api.demo.writable', [])) : [],
+            // Shorthand grants included whenever a finer one is, which is what
+            // admin2 checks to open an editor at all; `grants` is the full list.
+            'writable' => $enabled ? DemoPolicy::coarse((array) $this->config->get('plugins.api.demo.writable', [])) : [],
+            'grants' => $enabled ? DemoPolicy::expand((array) $this->config->get('plugins.api.demo.writable', [])) : [],
             'reset_interval' => $manager->resetIntervalMinutes(),
             'seconds_until_reset' => $enabled ? $manager->secondsUntilReset() : null,
         ];
@@ -1096,12 +1526,14 @@ abstract class AbstractApiController
      *
      * @return array<string, mixed>
      */
-    protected function finalizeAuthenticatedUser(UserInterface $user, ServerRequestInterface $request): array
+    protected function finalizeAuthenticatedUser(UserInterface $user, ServerRequestInterface $request, bool $secondFactorDone = false): array
     {
         // Gate API access AFTER the identity is established, so any onUserLogin
         // handlers (LDAP group→access mapping, etc.) have populated the access
         // matrix. Accepts super-admins, holders of admin.login, and API-only
         // users granted api.access.
+        // @scope-cap-exempt: a sign-in, before any credential exists, so there
+        // is no API-key scope to apply.
         if (
             !$this->isSuperAdmin($user)
             && !$user->authorize('admin.login')
@@ -1126,7 +1558,8 @@ abstract class AbstractApiController
 
         $jwt = new JwtAuthenticator($this->grav, $this->config);
 
-        if ($this->userRequiresTwoFactor($user)) {
+        // A passkey sign-in has proven both factors already.
+        if (!$secondFactorDone && $this->userRequiresTwoFactor($user)) {
             // Identity was proven — issue a 2FA challenge. The login only counts
             // as complete once the code verifies in /auth/2fa/verify; callers
             // must NOT reset any rate limiter or fire a success event yet.

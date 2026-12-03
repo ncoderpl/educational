@@ -267,6 +267,7 @@ paths:
                         demo_mode:
                           enabled: false
                           writable: []
+                          grants: []
                           reset_interval: 30
                           seconds_until_reset: null
                 challenge:
@@ -516,6 +517,123 @@ paths:
       responses:
         "204":
           description: Token revoked successfully. No content returned.
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /auth/passkey:
+    get:
+      operationId: getPasskeyStatus
+      tags: [Auth]
+      summary: Whether passkey sign-in is offered
+      description: |
+        Tells a login screen whether to offer passkey sign-in: true with Login 3.12 or later on Grav 2 when `plugins.login.passkeys.enabled` is on. Public.
+      security: []
+      responses:
+        "200":
+          description: Passkey availability.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      enabled:
+                        type: boolean
+              example:
+                data:
+                  enabled: true
+    post:
+      operationId: passkeyLogin
+      tags: [Auth]
+      summary: Sign in with a passkey
+      description: |
+        Finish a passkey ceremony started with `POST /auth/passkey/options`. With `for: sign-in` a passkey alone signs in: it is both factors, so the account is never asked for its 2FA code and the token pair comes back at once. With `for: two-step` it takes the place of the 2FA code after a password: send the `challenge_token` from the `requires_2fa` response, and the challenge token is burned on success.
+        Public. JSON only (415 otherwise). Answers that fail count against the Login plugin's `passkey_attempts` limit per IP (and, for `two-step`, the account's 2FA limit), and are refused with 429 once it is used up. 403 when the site does not offer passkeys.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [for, ticket, credential]
+              properties:
+                for:
+                  type: string
+                  enum: [sign-in, two-step]
+                ticket:
+                  type: string
+                  description: The `ticket` from `POST /auth/passkey/options`. Works once.
+                credential:
+                  type: object
+                  description: The browser's PublicKeyCredential in its JSON form (binary fields base64url).
+                challenge_token:
+                  type: string
+                  description: Required for `two-step`. The `challenge_token` from the `requires_2fa` login response.
+      responses:
+        "200":
+          description: Passkey accepted. Token pair returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/AuthTokenPairWithUser"
+        "401":
+          description: The passkey didn't check out, or the challenge token is invalid or expired.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /auth/passkey/options:
+    post:
+      operationId: passkeyLoginOptions
+      tags: [Auth]
+      summary: Start a passkey sign-in
+      description: |
+        Options for `navigator.credentials.get()` and a one-use `ticket` to send back with the answer to `POST /auth/passkey`. With `for: sign-in` the browser offers any passkey it holds for this site; with `for: two-step` (and the `challenge_token` from a `requires_2fa` response) only that account's passkeys. Binary fields are base64url.
+        Public. JSON only (415 otherwise). Each call counts against the Login plugin's `passkey_options` limit per IP. 403 when the site does not offer passkeys.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [for]
+              properties:
+                for:
+                  type: string
+                  enum: [sign-in, two-step]
+                challenge_token:
+                  type: string
+                  description: Required for `two-step`.
+      responses:
+        "200":
+          description: WebAuthn request options and the ticket.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PasskeyCeremony"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "422":
           $ref: "#/components/responses/ValidationError"
         "429":
@@ -938,7 +1056,7 @@ paths:
       tags: [Auth]
       summary: List SSO login providers
       description: |
-        Return the single sign-on buttons to show on the login screen, collected from every plugin that answers the `onApiLoginProviders` event (for example Login OAuth2). An empty list means password login only. Public.
+        Return the single sign-on buttons to show on the login screen, collected from every plugin that answers the `onApiLoginProviders` event (for example Login OAuth2), and whether the login screen shows the username and password form (`show_password_form`, the `login.show_password_form` setting, which those plugins can turn off; always true while no provider is offered). An empty list means password login only. Public.
       security: []
       responses:
         "200":
@@ -950,11 +1068,15 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [providers, show_password_form]
                     properties:
                       providers:
                         type: array
                         items:
                           $ref: "#/components/schemas/AuthSsoProvider"
+                      show_password_form:
+                        type: boolean
+                        description: Whether the login screen shows the username and password form.
               example:
                 data:
                   providers:
@@ -962,6 +1084,7 @@ paths:
                       label: GitHub
                       icon: fa-github
                       plugin: login-oauth2
+                  show_password_form: true
 
   /auth/sso/{provider}/start:
     parameters:
@@ -1126,8 +1249,25 @@ paths:
 
         The listing uses a lightweight serialization that excludes content,
         media, and children for performance. Every row carries a `permissions`
-        object with the caller's effective per-page capabilities; rows are never
-        dropped for a page whose own rules deny reading.
+        object with the caller's effective per-page capabilities (the same
+        object, under the same key, as `GET /pages/{route}`) and an
+        `ancestor_only` flag.
+
+        Pages the caller may not `read` or may not `list` under the pages' own
+        `header.permissions` rules are left out (getgrav/grav-plugin-admin2#209),
+        and `meta.pagination.total`, the pages and `locate` count only the rest.
+        A folder listing (`children_of`, or `root=true`) also keeps a child the
+        caller can't read when a page somewhere below it can be read and listed,
+        so a tree can still be opened down to that page: such a row has
+        `ancestor_only: true`, its real `permissions` (`read: false`, …) and
+        only `route`, `raw_route`, `parent_route`, `slug`, `title`, `menu`,
+        `order` and `has_children`; opening it on its own route is a 403. With
+        `editable=true` a child the caller can read but not update is kept the
+        same way, but as a full row: it has `ancestor_only: true` and
+        `permissions.read: true`, and opens (read-only) like any other page.
+        Every other row has `ancestor_only: false`. A flat listing never keeps such rows. Super
+        admins, and sites where no page has a `permissions` block, see every
+        page as before.
 
         Requires `api.pages.read`.
       parameters:
@@ -1202,6 +1342,24 @@ paths:
           schema:
             type: boolean
           example: true
+        - name: editable
+          in: query
+          description: |
+            `true` keeps only the pages the caller may update (their
+            `permissions.update`), as well as read and list. `create` keeps
+            the pages the caller may add pages under (their
+            `permissions.create`) instead, for the Add Page parent picker. In a
+            folder listing a child that doesn't pass is kept, with
+            `ancestor_only: true`, when a page below it does, so the tree still
+            leads to every such page; the row's `permissions` still say whether
+            the caller may read it. Any other value is ignored (it is not a
+            "read-only pages" filter). A convenience for the admin's page list,
+            not a security boundary: every endpoint still checks the page's
+            own rules.
+          schema:
+            type: string
+            enum: ['true', 'false', 'create']
+          example: 'true'
         - name: search
           in: query
           description: |
@@ -1422,6 +1580,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - $ref: "#/components/parameters/lang"
+        - $ref: "#/components/parameters/pageResource"
         - name: summary
           in: query
           description: |
@@ -1525,6 +1684,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - $ref: "#/components/parameters/lang"
+        - $ref: "#/components/parameters/pageResource"
         - $ref: "#/components/parameters/ifMatch"
       requestBody:
         required: true
@@ -1584,9 +1744,14 @@ paths:
         with children is refused with a 422.
 
         Requires `api.pages.write`, subject to the page's own `delete` rule.
+
+        When a plugin keeps deleted pages (for example in a trash) and
+        attaches a way to undo the delete through `onApiPageDeleted`, the
+        response is a 200 carrying that `undo` action instead of a 204.
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - $ref: "#/components/parameters/lang"
+        - $ref: "#/components/parameters/pageResource"
         - name: children
           in: query
           description: |
@@ -1597,6 +1762,24 @@ paths:
             type: boolean
             default: true
       responses:
+        "200":
+          description: Page deleted, and a plugin attached a way to undo the delete.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      undo:
+                        $ref: "#/components/schemas/PageDeleteUndo"
+              example:
+                data:
+                  undo:
+                    method: POST
+                    endpoint: /revisions-pro/trash/20261027-175708-b358ae091c/restore
+                    label: Undo
         "204":
           description: Page deleted successfully. No content returned.
         "401":
@@ -1676,8 +1859,12 @@ paths:
         at a new route. The destination parent must exist and the target
         route must not already be occupied (422 otherwise). If the source
         declares a `slug:` in its frontmatter, the copy's is rewritten to the
-        new folder name. If the copy cannot be resolved afterwards, only
-        `route` and `slug` are returned.
+        new folder name. The copy and the pages under it drop the `routes`
+        addresses (`default`, `canonical`, `aliases`) they copied, since the
+        source still answers to them. A copy of a numbered page (`01.bar`) is numbered
+        after the last numbered page in the destination; a copy of an
+        unnumbered page stays unnumbered. If the copy cannot be resolved
+        afterwards, only `route` and `slug` are returned.
 
         Requires `api.pages.write`, subject to the source page's `read` rule
         and the destination parent's `create` rule.
@@ -1693,8 +1880,23 @@ paths:
               properties:
                 route:
                   type: string
-                  description: The full route for the copied page.
+                  description: |
+                    The full route for the copied page. The last segment may
+                    carry an order prefix (`/blog/03.my-post-copy`), which
+                    names the folder and is left out of the route.
                   example: /blog/my-post-copy
+                order:
+                  oneOf:
+                    - type: integer
+                      nullable: true
+                    - type: string
+                      enum: [auto]
+                  description: |
+                    Order prefix for the copy's folder. `auto` takes the next
+                    number after the destination's numbered pages (none when
+                    it has none) and null leaves the folder unnumbered.
+                    Omitted, a numbered source is numbered `auto` (starting
+                    at 1) and an unnumbered one is not.
             example:
               route: /blog/my-post-copy
       responses:
@@ -1914,6 +2116,17 @@ paths:
                         Appended to each page's slug to name the copy. Must be
                         a single path segment.
                       example: "-copy"
+                    order:
+                      oneOf:
+                        - type: integer
+                          nullable: true
+                        - type: string
+                          enum: [auto]
+                      description: |
+                        Order prefix for each copy, as on
+                        `POST /pages/{route}/copy`. Omitted, a numbered page's
+                        copy is numbered after the destination's last numbered
+                        page.
             example:
               operation: publish
               routes:
@@ -1991,8 +2204,19 @@ paths:
         filesystem failure part-way is rolled back on a best-effort basis and
         also returns 422.
 
-        The response lists every child of each affected parent (old and new),
-        not only the pages named in the request.
+        Positions never leave two children of a folder with the same number.
+        A client numbers a drop against the siblings its listing showed, which
+        leaves out pages the caller may not read (getgrav/grav-plugin-admin2#209),
+        so the server merges the requested positions with the numbers of every
+        child the request doesn't touch: a requested position goes first on a
+        tie, and any later number that would repeat or go backwards is raised
+        to the next free one. Pages whose number still fits keep it, gaps
+        included, so a request that clashes with nothing is carried out as
+        sent; a sibling that has to make room is renamed with the batch.
+
+        The response lists the children of each affected parent (old and new),
+        not only the pages named in the request, limited to the rows the
+        caller's own folder listing returns (with `ancestor_only`).
 
         Requires `api.pages.write`. A page whose own rules deny `update`, or
         a destination parent that denies `create`, fails the whole request
@@ -2099,11 +2323,18 @@ paths:
       summary: Reorder children of a page
       description: |
         Set the ordering of child pages under the specified parent route.
-        The slugs in `order` get numeric folder prefixes 1, 2, 3… in the
-        order given (keeping the widest prefix width already used among the
-        siblings). Every slug must be an immediate child of the page (422
-        otherwise). Children not listed keep their current folder name and
-        prefix.
+        The slugs in `order` are put in the order given, and every child is
+        numbered 1, 2, 3… (keeping the widest prefix width already used among
+        the siblings). Every slug must be an immediate child of the page (422
+        otherwise).
+
+        `order` may list only some of the children, as a caller whose listing
+        leaves out pages it may not read will (getgrav/grav-plugin-admin2#209).
+        Children not listed keep their place in the folder and the listed ones
+        are reordered around them, so no two children end up with the same
+        number. A child not listed that has no number keeps having none.
+        Listing every child gives exactly the order sent. The response lists
+        only the children the caller's own folder listing returns.
 
         Requires `api.pages.write`, subject to the parent page's own
         `update` rule.
@@ -2255,8 +2486,12 @@ paths:
         settings) are rejected, checked against every dot-separated part of
         the name, and SVG content is sanitized on arrival.
 
-        Requires `api.media.write`; a page whose own rules deny `update`
-        returns 403.
+        Requires `api.media.write`. On a page with page-level rules it also
+        follows the page's own `media` rule, or that block's `update` rule
+        where it says nothing about media: a 403 for an editor who may read
+        the page but not change its media. Pages without rules need
+        `api.media.write` alone (getgrav/grav-plugin-admin2#209,
+        getgrav/grav-plugin-api#77).
       parameters:
         - $ref: "#/components/parameters/pageRoute"
       requestBody:
@@ -2337,8 +2572,12 @@ paths:
         stored only as a retina variant can still be deleted by its base
         name.
 
-        Requires `api.media.write`; a page whose own rules deny `update`
-        returns 403.
+        Requires `api.media.write`. On a page with page-level rules it also
+        follows the page's own `media` rule, or that block's `update` rule
+        where it says nothing about media: a 403 for an editor who may read
+        the page but not change its media. Pages without rules need
+        `api.media.write` alone (getgrav/grav-plugin-admin2#209,
+        getgrav/grav-plugin-api#77).
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - name: filename
@@ -2403,8 +2642,12 @@ paths:
         Values are stripped of HTML tags and control characters on save, since
         they render into `<img>` attributes on the site.
 
-        Requires `api.media.write`; a page whose own rules deny `update`
-        returns 403.
+        Requires `api.media.write`. On a page with page-level rules it also
+        follows the page's own `media` rule, or that block's `update` rule
+        where it says nothing about media: a 403 for an editor who may read
+        the page but not change its media. Pages without rules need
+        `api.media.write` alone (getgrav/grav-plugin-admin2#209,
+        getgrav/grav-plugin-api#77).
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - $ref: "#/components/parameters/mediaFilename"
@@ -2434,14 +2677,117 @@ paths:
         Reserved/technical keys are preserved; the sidecar is deleted only if
         nothing else remains in it.
 
-        Requires `api.media.write`; a page whose own rules deny `update`
-        returns 403.
+        Requires `api.media.write`. On a page with page-level rules it also
+        follows the page's own `media` rule, or that block's `update` rule
+        where it says nothing about media: a 403 for an editor who may read
+        the page but not change its media. Pages without rules need
+        `api.media.write` alone (getgrav/grav-plugin-admin2#209,
+        getgrav/grav-plugin-api#77).
       parameters:
         - $ref: "#/components/parameters/pageRoute"
         - $ref: "#/components/parameters/mediaFilename"
       responses:
         "204":
           description: Metadata cleared. No content returned.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /pages/{route}/media/batch/meta:
+    post:
+      operationId: batchUpdatePageMediaMeta
+      tags: [Media]
+      summary: Apply metadata to several page media files
+      description: |
+        Write the same metadata fields to many media files on one page at once.
+        Only the configured fields present in `fields` change; each file keeps
+        its other values. The field values are checked once before anything is
+        written, so an invalid value (or a `required` field sent empty) fails
+        the whole request with a 422. Each filename is then handled on its own,
+        so a per-file problem such as a missing file is reported in `results`
+        without stopping the rest. Filenames must be flat names on the page
+        (no path separators). The number of files is capped by
+        `plugins.api.batch.max_items` (default 50).
+
+        Requires `api.media.write`. On a page with page-level rules it also
+        follows the page's own `media` rule, or that block's `update` rule
+        where it says nothing about media: a 403 for an editor who may read
+        the page but not change its media. Pages without rules need
+        `api.media.write` alone (getgrav/grav-plugin-admin2#209,
+        getgrav/grav-plugin-api#77).
+      parameters:
+        - $ref: "#/components/parameters/pageRoute"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [files, fields]
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  description: Filenames of media files on this page (flat names, no path).
+                  items:
+                    type: string
+                fields:
+                  type: object
+                  additionalProperties:
+                    oneOf:
+                      - type: string
+                      - type: number
+                      - type: boolean
+                      - type: array
+                        items:
+                          type: string
+                  description: Metadata field key to value, validated the same way as a single-file write. An empty string (or empty array for a `tags` field) clears that field.
+            example:
+              files: [beach.jpg, dunes.jpg]
+              fields:
+                tags: [beach, summer]
+                title: Dunes at dawn
+      responses:
+        "200":
+          description: Per-file results.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      results:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            filename:
+                              type: string
+                            status:
+                              type: string
+                              enum: [success, error]
+                            message:
+                              type: string
+                              description: Present only when `status` is `error`.
+                          required: [filename, status]
+                      total:
+                        type: integer
+                      successful:
+                        type: integer
+                      failed:
+                        type: integer
+              example:
+                data:
+                  results:
+                    - { filename: beach.jpg, status: success }
+                    - { filename: missing.jpg, status: error, message: Media file 'missing.jpg' not found on this page. }
+                  total: 2
+                  successful: 1
+                  failed: 1
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -2527,10 +2873,16 @@ paths:
         A page that its parent's listing leaves out (a folder with no content
         file) gets `index: -1` and null `prev` and `next`.
 
-        Pages the caller can't read on their own route are left out first:
-        `parent` is null when the parent is unreadable, `prev`, `next` and
-        `first_child` are the nearest readable pages, and `index` and `total`
-        count only readable siblings.
+        Only the pages the parent's folder listing returns as normal rows
+        count (getgrav/grav-plugin-admin2#209): pages the caller may read and
+        list, and with `editable=true` only those they may also update. Rows the
+        listing keeps only as `ancestor_only` can't be opened, so they are
+        skipped too: `prev`, `next` and `first_child` are the nearest such
+        pages, and `index` and `total` count only them (`index` is -1 when the
+        page itself isn't one, for example a read-only page under
+        `editable=true`). `parent` is null when the caller may not read and
+        list it; under `editable=true` a readable parent they can't update is
+        returned with `ancestor_only: true`.
 
         Requires `api.pages.read` (or a page-level read grant), and the page's
         own rules must allow reading it. An unknown route is a 404.
@@ -2543,6 +2895,13 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: editable
+          in: query
+          description: |
+            `true` steps only through pages the caller may update, matching
+            `GET /pages?editable=true`.
+          schema:
+            type: boolean
       responses:
         "200":
           description: The page's neighbours.
@@ -3361,7 +3720,7 @@ paths:
       tags: [Media]
       summary: Apply metadata to several site media files
       description: |
-        Write the same metadata fields to many site media files at once. Only the configured fields present in `fields` change; each file keeps its other values. Every file is handled on its own, so one failure is reported in `results` without stopping the rest. The number of files is capped by `plugins.api.batch.max_items` (default 50). Requires `api.media.write`.
+        Write the same metadata fields to many site media files at once. Only the configured fields present in `fields` change; each file keeps its other values. The field values are checked once before anything is written, so an invalid value (or a `required` field sent empty) fails the whole request with a 422. Each file is then handled on its own, so a per-file problem such as a missing file is reported in `results` without stopping the rest. The number of files is capped by `plugins.api.batch.max_items` (default 50). Requires `api.media.write`.
       requestBody:
         required: true
         content:
@@ -3381,10 +3740,12 @@ paths:
                   additionalProperties:
                     oneOf:
                       - type: string
+                      - type: number
+                      - type: boolean
                       - type: array
                         items:
                           type: string
-                  description: Metadata field key to value. An empty string (or empty array for a `tags` field) clears that field.
+                  description: Metadata field key to value, validated the same way as a single-file write. An empty string (or empty array for a `tags` field) clears that field.
             example:
               files: [photos/beach.jpg, photos/dunes.jpg]
               fields:
@@ -4106,6 +4467,24 @@ paths:
         and so does a site without the Login plugin or with the setting off.
         Use `DELETE /users/{username}/email-change` to cancel a waiting change
         and `POST /users/{username}/email-change/resend` to mail the link again.
+
+        **Changing your own password** (API 1.1.0 or later) takes your current
+        password in `current_password` next to the new `password`, whatever
+        permissions you hold. Without it, or with a wrong one, the whole
+        request is refused with 422 and a field error on `current_password`.
+        Each try counts against the Login plugin's sign-in limits for the
+        account and the IP, so too many wrong ones return 429 with
+        `Retry-After`. An account with no password yet (`has_password: false`,
+        such as one created by a sign-in service) sets its first password
+        without one. An admin with `api.users.write` setting someone else's
+        password sends only `password`, as before.
+
+        Any password change signs the account out everywhere: every API token
+        issued before it stops working, and with the Login plugin 3.11.0 or
+        later so do its other browser sessions and remember-me cookies. When
+        you change your own password with a JWT, the response carries a fresh
+        token pair in `meta.tokens` so you stay signed in; a browser session
+        making the change stays signed in by itself.
       parameters:
         - $ref: "#/components/parameters/username"
         - $ref: "#/components/parameters/ifMatch"
@@ -4115,10 +4494,18 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/UpdateUserRequest"
-            example:
-              fullname: Jane Doe
-              email: jane@example.com
-              state: enabled
+            examples:
+              profile:
+                summary: Update profile fields
+                value:
+                  fullname: Jane Doe
+                  email: jane@example.com
+                  state: enabled
+              ownPassword:
+                summary: Change your own password
+                value:
+                  current_password: my-old-password
+                  password: A-new-passw0rd
       responses:
         "200":
           description: User updated successfully.
@@ -4132,6 +4519,30 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/User"
+                  meta:
+                    type: object
+                    description: Only present when there is something to add.
+                    properties:
+                      message:
+                        type: string
+                        description: Where the confirmation link for a new email address went.
+                      tokens:
+                        type: object
+                        description: |
+                          A fresh token pair, sent when you changed your own
+                          password with a JWT. The change ended the token the
+                          request came with, so replace it with these.
+                        properties:
+                          access_token:
+                            type: string
+                          refresh_token:
+                            type: string
+                          token_type:
+                            type: string
+                            example: Bearer
+                          expires_in:
+                            type: integer
+                            example: 3600
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -4274,8 +4685,27 @@ paths:
         it for another user requires `api.users.write`, and only a super admin
         may do it for a super admin. Returns 500 when the Login plugin's 2FA
         support is not installed.
+
+        **Replacing your own active 2FA** (API 1.1.0 or later): when your own
+        account has 2FA on, a new secret takes a valid current `code`, since it
+        switches 2FA off; without one, or with a wrong one, it is refused with
+        422 and a field error on `code`, and wrong codes count against the
+        Login plugin's 2FA limit (429). First-time setup needs no code, and
+        neither does an admin with `api.users.write` resetting someone else's
+        (lost-device recovery).
       parameters:
         - $ref: "#/components/parameters/username"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: Current authenticator code. Required when your own account has 2FA on.
+                  example: "123456"
       responses:
         "200":
           description: 2FA secret and QR code generated.
@@ -4305,6 +4735,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
@@ -4683,7 +5115,7 @@ paths:
       tags: [Users]
       summary: Turn off 2FA
       description: |
-        Turn off two-factor authentication and clear the secret. The account owner needs `api.access` and must send a valid current `code`. A caller with `api.users.write` (or a super admin), acting through a token or key whose scope includes `api.users.write`, can turn it off for another user without a code, for lost-device recovery; only super admins can do so for a super-admin account.
+        Turn off two-factor authentication and clear the secret. The account owner needs `api.access` and, while 2FA is on, must send a valid current `code`, whatever permissions they hold (API 1.1.0 or later; before that a caller with `api.users.write` could turn off their own without one). Without a code, or with a wrong one, it is refused with 422 and a field error on `code`, and wrong codes count against the Login plugin's 2FA limit (429). A caller with `api.users.write` (or a super admin), acting through a token or key whose scope includes `api.users.write`, can turn it off for another user without a code, for lost-device recovery; only super admins can do so for a super-admin account.
       parameters:
         - $ref: "#/components/parameters/username"
       requestBody:
@@ -4695,7 +5127,7 @@ paths:
               properties:
                 code:
                   type: string
-                  description: Current authenticator code. Required when disabling your own 2FA without `api.users.write`.
+                  description: Current authenticator code. Required when turning off your own 2FA while it is on.
                   example: "123456"
       responses:
         "200":
@@ -4714,6 +5146,181 @@ paths:
               example:
                 data:
                   twofa_enabled: false
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /users/{username}/passkeys:
+    get:
+      operationId: listUserPasskeys
+      tags: [Users]
+      summary: List a user's passkeys
+      description: |
+        The account's passkeys: names and dates, never the keys. `enabled` says whether the site offers passkeys at all, and `proof` what adding or removing your own takes (`password`, `code` for an account without a password and with 2FA on, or `unavailable` for an account with neither, which can't change its passkeys until it sets one; always null on someone else's account). Your own account needs `api.access`; another user's needs `api.users.read`.
+      parameters:
+        - $ref: "#/components/parameters/username"
+      responses:
+        "200":
+          description: The account's passkeys.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      enabled:
+                        type: boolean
+                      proof:
+                        type: string
+                        nullable: true
+                        enum: [password, code, unavailable, null]
+                      passkeys:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Passkey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: addUserPasskey
+      tags: [Users]
+      summary: Finish adding a passkey
+      description: |
+        Store the passkey the browser made from `POST /users/{username}/passkeys/options`. Your own account only (403 otherwise), with `api.access`. 422 when the answer doesn't check out, the passkey is already in use, or the account holds the most passkeys it can (20).
+      parameters:
+        - $ref: "#/components/parameters/username"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket, credential]
+              properties:
+                ticket:
+                  type: string
+                credential:
+                  type: object
+                  description: The browser's new PublicKeyCredential in its JSON form (binary fields base64url).
+      responses:
+        "201":
+          description: Passkey added.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Passkey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /users/{username}/passkeys/options:
+    post:
+      operationId: startUserPasskey
+      tags: [Users]
+      summary: Start adding a passkey
+      description: |
+        Options for `navigator.credentials.create()` and a one-use `ticket`. Your own account only (403 otherwise), with `api.access`, and it takes `current_password` (or, for an account without a password and with 2FA on, the current `code`). Wrong passwords and codes count against the Login plugin's limits (429), and so does each call against `passkey_options`. An account with neither a password nor 2FA gets 403. Nobody can add a passkey to another account.
+      parameters:
+        - $ref: "#/components/parameters/username"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                current_password:
+                  type: string
+                code:
+                  type: string
+      responses:
+        "200":
+          description: WebAuthn creation options and the ticket.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PasskeyCeremony"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /users/{username}/passkeys/{id}:
+    patch:
+      operationId: renameUserPasskey
+      tags: [Users]
+      summary: Rename a passkey
+      description: |
+        Rename one of your own passkeys (up to 60 characters). Your own account only, with `api.access`.
+      parameters:
+        - $ref: "#/components/parameters/username"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        "200":
+          description: Passkey renamed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: removeUserPasskey
+      tags: [Users]
+      summary: Remove a passkey
+      description: |
+        Remove a passkey. Your own takes `current_password` (or the 2FA `code`, as for adding one), in the body or the query. A caller with `api.users.write` (or a super admin), through a token or key whose scope includes it, can remove another user's passkey without proof, for a lost device; only super admins can do so for a super-admin account.
+      parameters:
+        - $ref: "#/components/parameters/username"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Passkey removed.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -4811,7 +5418,7 @@ paths:
       description: |
         Returns the environment Grav detected for this request and the
         environments that can be selected as configuration write targets.
-        Requires `api.system.read`.
+        Requires `api.access`.
 
         The first entry is always the base configuration (`user/config`),
         with `name: ""` and `label: "Default"`. Every other entry is an
@@ -5639,7 +6246,10 @@ paths:
       summary: Get plugin changelog content
       description: |
         Return the raw Markdown content of the specified plugin's CHANGELOG.md
-        file.
+        file. When the GPM repository has newer releases than the installed
+        version, their entries come first, written the way CHANGELOG.md writes
+        them (`# v{version}` then `## {date}`). If the repository can't be
+        read, only the installed file is returned.
 
         With `available=true` it returns what an update would change instead: the GPM repository's changelog entries for versions newer than the installed one, assembled into one Markdown document with a `# v{version} ({date})` heading per version (the same format as `GET /gpm/grav/changelog`). It answers 404 when the plugin is not in the repository or has no newer entries. An API plugin older than this parameter ignores it and returns the installed CHANGELOG.md.
 
@@ -5742,7 +6352,10 @@ paths:
       summary: Get theme changelog content
       description: |
         Return the raw Markdown content of the specified theme's CHANGELOG.md
-        file.
+        file. When the GPM repository has newer releases than the installed
+        version, their entries come first, written the way CHANGELOG.md writes
+        them (`# v{version}` then `## {date}`). If the repository can't be
+        read, only the installed file is returned.
 
         With `available=true` it returns what an update would change instead: the GPM repository's changelog entries for versions newer than the installed one, assembled into one Markdown document with a `# v{version} ({date})` heading per version (the same format as `GET /gpm/grav/changelog`). It answers 404 when the theme is not in the repository or has no newer entries. An API plugin older than this parameter ignores it and returns the installed CHANGELOG.md.
 
@@ -7113,7 +7726,7 @@ paths:
                         example: last-run
                       process_available:
                         type: boolean
-                        description: Whether PHP can start processes (`proc_open`), which running jobs from the admin needs.
+                        description: Whether PHP can start processes (`proc_open`), which running command jobs from the admin needs. Jobs that call a PHP function run without it (see each job's `runnable`).
                         example: true
                       last_run:
                         type: string
@@ -7495,7 +8108,22 @@ paths:
                             example: true
                           driver:
                             type: string
+                            description: The configured `system.cache.driver` setting.
                             example: auto
+                          active:
+                            type: string
+                            nullable: true
+                            description: |
+                              The driver Grav is really using: what `auto`
+                              picked, or `file` when the configured driver
+                              was unavailable. Null when core doesn't report it.
+                            example: apcu
+                          fallback:
+                            type: boolean
+                            description: |
+                              True when the configured driver was unavailable
+                              and Grav fell back to `active`.
+                            example: false
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -7561,6 +8189,11 @@ paths:
                           nullable: true
                           description: Optional web component tag name for custom rendering.
                           example: null
+                        v:
+                          type: string
+                          nullable: true
+                          description: Set on a plugin report with a `component`. Version of `admin-next/reports/{component}.js` (its mtime and size in hex, as in its ETag), `null` when the file is missing. Pass it as `v` to `/admin-next/modules/plugins/{provider}/report/{component}` to get a URL that can be cached for a year.
+                          example: 6a0f3c21-4f2e
                         status:
                           type: string
                           enum: [success, warning, error]
@@ -7569,7 +8202,7 @@ paths:
                         message:
                           type: string
                           description: Summary message for the report.
-                          example: "Security Scan complete: No issues found."
+                          example: "Security Scan complete: No XSS issues found in page content."
                         meta:
                           type: object
                           additionalProperties: true
@@ -7665,6 +8298,60 @@ paths:
                         type: integer
                         description: Number of ring-buffer events removed because this addition resolved them.
                         example: 2
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /reports/twig-content/trusted-partial:
+    post:
+      operationId: addTwigTrustedPartial
+      tags: [Reports]
+      summary: Trust a theme or plugin template that page content includes
+      description: |
+        Appends one template name to `security.twig_sandbox.trusted_partials` and saves it to `user/config/security.yaml`. Since Grav 2.2.18, a theme or plugin template that page content includes follows the content sandbox, so a page that includes a partial using `raw` or a theme function shows its Twig as plain text. Trusting the partial lets it render as the theme renders it, without allowing the blocked filter or function for all page content. The live config is updated, the standard cache is cleared and `onApiConfigUpdated` fires with scope `security`.
+
+        The name must be a relative `.twig` template path, written exactly as the page's `{% include %}` names it. The report offers it as an event's `partial`. Report events from a partial that is now trusted are left out of the report.
+
+        Needs Grav 2.2.18 or later. Super admin only. An API key needs `admin.super` in its scopes; demo accounts are rejected.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template]
+              properties:
+                template:
+                  type: string
+                  description: Template name as the page's include tag writes it.
+                  example: partials/teams.html.twig
+      responses:
+        "200":
+          description: Template added (or already present) and the list saved.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                        enum: [trusted_partials]
+                      template:
+                        type: string
+                        example: partials/teams.html.twig
+                      value:
+                        type: array
+                        description: The site's full `trusted_partials` list (Grav's built-in entries are added to it in code).
+                        items:
+                          type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -8843,6 +9530,9 @@ paths:
           description: |
             When `1`, `true` or `yes`, return modular templates (the ones used
             as sub-pages of a modular parent) instead of regular templates.
+            A modular template's `label` is the `title` of its own blueprint
+            (`blueprints/modular/<name>.yaml`), or its file name made readable
+            when it has none.
           schema:
             type: string
             default: "false"
@@ -9630,6 +10320,8 @@ paths:
         Every multipart file part is saved (nested file arrays are flattened). Each file is capped at 64 MB, and the field's own `filesize` can only tighten that. Extensions listed in `security.uploads_dangerous_extensions` are refused in any dot-separated part of the name (so `shell.php.jpg` fails), as are config-type extensions (`yaml`, `yml`, `json`, `twig`, `env`, `neon`, `lock`), page content (`md`, `markdown`) and stylesheets (`css`, `scss`, `sass`, `less`). Uploads into `user/accounts/` are restricted to image extensions, and uploads resolving into `user/config/` or `user/env/*/config/` are refused with 403. SVG files are sanitized after saving.
         A developer can allow page content or stylesheets for one field by listing them in that field's blueprint, for example `allow_extensions: [css]`. The server reads this from the blueprint that owns `scope` (a plugin or theme config blueprint, the page template's blueprint, or the account blueprint), never from the request: the request only names the field in `field`, and the upload's `destination` must be that field's own `destination`. `allow_extensions` can only lift `md`, `markdown`, `css`, `scss`, `sass` and `less`; dangerous and config-type extensions, the accounts image-only rule and the config directory block always apply.
         `self@:` against a `users/<username>` scope for another account needs `api.users.write` or super-admin.
+        Where the file lands also decides who may write it, judged on the logical path and on the realpath (themes and plugins are often symlinked in): anywhere in `user/themes/` or `user/plugins/` (a theme logo or favicon, a plugin asset) also needs `api.config.write`; a Twig template folder (a theme's or plugin's `templates/`, at any depth, or another registered template path) and anything outside `user/` (`cache://`, `log://`, `system://`, the root `assets/`) need super-admin. A file that lands in a page's folder under `user/pages/` (`self@:` on a page blueprint, a `page://` destination) changes that page's media, so on a page with page-level rules it follows the page's `media` rule (or its `update` rule where the block says nothing about media), as page media does (getgrav/grav-plugin-admin2#209, getgrav/grav-plugin-api#77). Refusals are 403, and an API key's scopes cap both permissions.
+        File names ending in a space or a dot, or containing control or invisible formatting characters, are refused with 422.
       requestBody:
         required: true
         content:
@@ -9698,7 +10390,7 @@ paths:
       summary: Delete a file saved by a blueprint file field
       description: |
         Remove a file previously saved through `POST /blueprint-upload`, plus its `.meta.yaml` sidecar when present. Requires `api.media.write`.
-        `path` is the logical path the upload returned, relative to the user root (`user/` prefix optional). Absolute input, `..` and null bytes are rejected. Targets in `user/config/` or `user/env/*/config/` are refused with 403. Under `user/accounts/` only image files may be deleted, and without `api.users.write` only the caller's own avatar (403 otherwise). The same extension denylist as the upload applies, so page content (`.md`) and stylesheets can't be deleted here unless `field` and `scope` name a blueprint field that allows them with `allow_extensions` and the file sits in the folder that field's `destination` resolves to.
+        `path` is the logical path the upload returned, relative to the user root (`user/` prefix optional). Absolute input, `..` and null bytes are rejected. Targets in `user/config/` or `user/env/*/config/` are refused with 403. The same folder rules as the upload apply: deleting in `user/themes/` or `user/plugins/` also needs `api.config.write`, in a Twig template folder super-admin, and in a page's folder the page's `media` rule, or its `update` rule where the block says nothing about media (403 otherwise). Under `user/accounts/` only image files may be deleted, and without `api.users.write` only the caller's own avatar (403 otherwise). The same extension denylist as the upload applies, so page content (`.md`) and stylesheets can't be deleted here unless `field` and `scope` name a blueprint field that allows them with `allow_extensions` and the file sits in the folder that field's `destination` resolves to.
         The call is idempotent: a file that no longer exists returns 204.
       requestBody:
         required: true
@@ -10124,7 +10816,7 @@ paths:
       tags: [Languages]
       summary: List admin interface languages
       description: |
-        Returns the locales the admin interface itself can be shown in, one per `languages/*.yaml` file shipped by the admin2 plugin (as opposed to `GET /languages`, which lists the site's content languages). Requires `api.system.read`. Sorted by native name; an empty list when admin2 is not installed.
+        Returns the locales the admin interface itself can be shown in, one per `languages/*.yaml` file shipped by the admin2 plugin (as opposed to `GET /languages`, which lists the site's content languages). Requires only `api.access`, since every admin user picks their own language from this list. Sorted by native name; an empty list when admin2 is not installed.
       responses:
         "200":
           description: Admin interface languages.
@@ -11179,13 +11871,186 @@ paths:
   # ---------------------------------------------------------------------------
   # admin-next
   # ---------------------------------------------------------------------------
+  /admin-next/modules/plugins/{slug}/{type}:
+    get:
+      operationId: getAdminModule
+      tags: [UI Extensions]
+      summary: Get a plugin page, widget or panel module
+      security: []
+      description: |
+        Serves a plugin's (or, for fields, a theme's) Admin Next web component as a same-origin ES module, for `import()`. The file under `admin-next/` gets one line in front that tells it its element tag, the same line Admin Next used to add in the browser before importing the code from a `blob:` URL, so a strict Content-Security-Policy no longer has to allow `blob:` scripts.
+
+        | `type` | File | Line put in front |
+        | --- | --- | --- |
+        | `page` | `admin-next/pages/{slug}.js` | `window.__GRAV_PAGE_TAG = "{tag}";` |
+        | `widget` | `admin-next/widgets/{slug}.js` (floating and dashboard widgets) | `window.__GRAV_WIDGET_TAG = "{tag}";` |
+        | `panel` | `admin-next/panels/{slug}.js` | `window.__GRAV_PANEL_TAG = "{tag}";` |
+        | `modal` | `admin-next/modals/{name}.js` | `window.__GRAV_MODAL_TAG = "{tag}";` |
+        | `report` | `admin-next/reports/{name}.js` | `window.__GRAV_REPORT_TAG = "{tag}";` |
+        | `field` | `admin-next/fields/{name}.js` | `window.__GRAV_FIELD_TAG = "{tag}";` |
+
+        Public: the same files are served by the webserver from `user/plugins/{slug}/admin-next/`, so no token is needed. Page, widget, panel, modal and report modules need the plugin to be enabled, as on the `/gpm/plugins/{slug}/*-script` routes; field modules are served for a disabled plugin too, so its settings form can use them.
+
+        With a `v` that matches the file (the `v` from `/custom-fields`, `/floating-widgets`, `/context-panels`, `/dashboard/widgets`, `/reports` or `/gpm/plugins/{slug}/page`), `Cache-Control` is `public, max-age=31536000, immutable`. Without one, or with an old one, it is `no-cache` and the `ETag` answers a conditional GET with 304.
+      parameters:
+        - $ref: "#/components/parameters/ExtensionScriptPluginSlug"
+        - name: type
+          in: path
+          required: true
+          description: Module type.
+          schema:
+            type: string
+            enum: [page, widget, panel]
+        - $ref: "#/components/parameters/AdminModuleTag"
+        - $ref: "#/components/parameters/AdminModuleVersion"
+        - $ref: "#/components/parameters/ExtensionScriptIfNoneMatch"
+      responses:
+        "200":
+          $ref: "#/components/responses/AdminModuleJs"
+        "304":
+          $ref: "#/components/responses/ExtensionScriptNotModified"
+        "404":
+          description: The package is not installed, the plugin is not enabled (except for fields), or it ships no such module.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: The slug, name or `tag` is not valid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /admin-next/modules/plugins/{slug}/{type}/{name}:
+    get:
+      operationId: getAdminModuleNamed
+      tags: [UI Extensions]
+      summary: Get a plugin modal, report or field module
+      security: []
+      description: |
+        Serves a plugin's (or, for fields, a theme's) Admin Next web component as a same-origin ES module, for `import()`. The file under `admin-next/` gets one line in front that tells it its element tag, the same line Admin Next used to add in the browser before importing the code from a `blob:` URL, so a strict Content-Security-Policy no longer has to allow `blob:` scripts.
+
+        | `type` | File | Line put in front |
+        | --- | --- | --- |
+        | `page` | `admin-next/pages/{slug}.js` | `window.__GRAV_PAGE_TAG = "{tag}";` |
+        | `widget` | `admin-next/widgets/{slug}.js` (floating and dashboard widgets) | `window.__GRAV_WIDGET_TAG = "{tag}";` |
+        | `panel` | `admin-next/panels/{slug}.js` | `window.__GRAV_PANEL_TAG = "{tag}";` |
+        | `modal` | `admin-next/modals/{name}.js` | `window.__GRAV_MODAL_TAG = "{tag}";` |
+        | `report` | `admin-next/reports/{name}.js` | `window.__GRAV_REPORT_TAG = "{tag}";` |
+        | `field` | `admin-next/fields/{name}.js` | `window.__GRAV_FIELD_TAG = "{tag}";` |
+
+        Public: the same files are served by the webserver from `user/plugins/{slug}/admin-next/`, so no token is needed. Page, widget, panel, modal and report modules need the plugin to be enabled, as on the `/gpm/plugins/{slug}/*-script` routes; field modules are served for a disabled plugin too, so its settings form can use them.
+
+        With a `v` that matches the file (the `v` from `/custom-fields`, `/floating-widgets`, `/context-panels`, `/dashboard/widgets`, `/reports` or `/gpm/plugins/{slug}/page`), `Cache-Control` is `public, max-age=31536000, immutable`. Without one, or with an old one, it is `no-cache` and the `ETag` answers a conditional GET with 304.
+      parameters:
+        - $ref: "#/components/parameters/ExtensionScriptPluginSlug"
+        - name: type
+          in: path
+          required: true
+          description: Module type.
+          schema:
+            type: string
+            enum: [modal, report, field]
+        - name: name
+          in: path
+          required: true
+          description: File name under `admin-next/modals/`, `admin-next/reports/` or `admin-next/fields/`, without `.js`. Letters, digits, `_`, `.` and `-`; no `..`.
+          schema:
+            type: string
+          example: youtube-insert
+        - $ref: "#/components/parameters/AdminModuleTag"
+        - $ref: "#/components/parameters/AdminModuleVersion"
+        - $ref: "#/components/parameters/ExtensionScriptIfNoneMatch"
+      responses:
+        "200":
+          $ref: "#/components/responses/AdminModuleJs"
+        "304":
+          $ref: "#/components/responses/ExtensionScriptNotModified"
+        "404":
+          description: The package is not installed, the plugin is not enabled (except for fields), or it ships no such module.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: The slug, name or `tag` is not valid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /admin-next/modules/themes/{slug}/{type}/{name}:
+    get:
+      operationId: getThemeAdminModule
+      tags: [UI Extensions]
+      summary: Get a theme field module
+      security: []
+      description: |
+        Serves a plugin's (or, for fields, a theme's) Admin Next web component as a same-origin ES module, for `import()`. The file under `admin-next/` gets one line in front that tells it its element tag, the same line Admin Next used to add in the browser before importing the code from a `blob:` URL, so a strict Content-Security-Policy no longer has to allow `blob:` scripts.
+
+        | `type` | File | Line put in front |
+        | --- | --- | --- |
+        | `page` | `admin-next/pages/{slug}.js` | `window.__GRAV_PAGE_TAG = "{tag}";` |
+        | `widget` | `admin-next/widgets/{slug}.js` (floating and dashboard widgets) | `window.__GRAV_WIDGET_TAG = "{tag}";` |
+        | `panel` | `admin-next/panels/{slug}.js` | `window.__GRAV_PANEL_TAG = "{tag}";` |
+        | `modal` | `admin-next/modals/{name}.js` | `window.__GRAV_MODAL_TAG = "{tag}";` |
+        | `report` | `admin-next/reports/{name}.js` | `window.__GRAV_REPORT_TAG = "{tag}";` |
+        | `field` | `admin-next/fields/{name}.js` | `window.__GRAV_FIELD_TAG = "{tag}";` |
+
+        Public: the same files are served by the webserver from `user/plugins/{slug}/admin-next/`, so no token is needed. Page, widget, panel, modal and report modules need the plugin to be enabled, as on the `/gpm/plugins/{slug}/*-script` routes; field modules are served for a disabled plugin too, so its settings form can use them.
+
+        With a `v` that matches the file (the `v` from `/custom-fields`, `/floating-widgets`, `/context-panels`, `/dashboard/widgets`, `/reports` or `/gpm/plugins/{slug}/page`), `Cache-Control` is `public, max-age=31536000, immutable`. Without one, or with an old one, it is `no-cache` and the `ETag` answers a conditional GET with 304.
+      parameters:
+        - $ref: "#/components/parameters/ExtensionScriptThemeSlug"
+        - name: type
+          in: path
+          required: true
+          description: Always `field` for a theme.
+          schema:
+            type: string
+            enum: [field]
+        - name: name
+          in: path
+          required: true
+          description: File name under `admin-next/modals/`, `admin-next/reports/` or `admin-next/fields/`, without `.js`. Letters, digits, `_`, `.` and `-`; no `..`.
+          schema:
+            type: string
+          example: youtube-insert
+        - $ref: "#/components/parameters/AdminModuleTag"
+        - $ref: "#/components/parameters/AdminModuleVersion"
+        - $ref: "#/components/parameters/ExtensionScriptIfNoneMatch"
+      responses:
+        "200":
+          $ref: "#/components/responses/AdminModuleJs"
+        "304":
+          $ref: "#/components/responses/ExtensionScriptNotModified"
+        "404":
+          description: The package is not installed, the plugin is not enabled (except for fields), or it ships no such module.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: The slug, name or `tag` is not valid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
   /admin-next/boot:
     get:
       operationId: getAdminNextBoot
       tags: [Admin Next]
       summary: Everything Admin Next loads at startup, in one request
       description: |
-        Returns, in one response, what Admin Next otherwise fetches with nine requests when it starts. Each member of `data` is exactly the `data` of its own endpoint, produced by the same code with the same permission check:
+        Returns, in one response, what Admin Next otherwise fetches with eleven requests when it starts. Each member of `data` is exactly the `data` of its own endpoint, produced by the same code with the same permission check:
 
         | Part | Same as |
         | --- | --- |
@@ -11197,6 +12062,8 @@ paths:
         | `context_panels` | `GET /context-panels` |
         | `custom_fields` | `GET /custom-fields` |
         | `languages` | `GET /languages` |
+        | `environments` | `GET /system/environments` |
+        | `stats` | `GET /dashboard/stats` |
         | `translations` | the `lang` and `checksum` of `GET /translations/{lang}` (the checksum is the ETag that endpoint sends), without the strings |
 
         A part the caller may not read, or one that fails, is left out of `data` and reported under the same key in `errors` with the status and title its own endpoint would have answered with (for example `languages` needs `api.pages.read`). One failing part never fails the response. `errors` is always present, as an empty object when every part succeeded.
@@ -11239,6 +12106,63 @@ paths:
                     checksum: 05e89a7f31f11d80a4860d431c6f0c7b
                 errors:
                   languages:
+                    status: 403
+                    title: Forbidden
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /admin-next/dashboard:
+    get:
+      operationId: getAdminNextDashboard
+      tags: [Admin Next]
+      summary: Everything the Admin Next dashboard loads, in one request
+      description: |
+        Returns, in one response, what the Admin Next dashboard otherwise fetches with nine requests when it opens. Its counts (`GET /dashboard/stats`) come with `GET /admin-next/boot`, since the sidebar's badges need them on every screen. Each member of `data` is exactly the `data` of its own endpoint: the endpoint's own handler runs with this request, so the same permission check applies.
+
+        | Part | Same as |
+        | --- | --- |
+        | `system_info` | `GET /system/info` |
+        | `notifications` | `GET /dashboard/notifications` |
+        | `popularity` | `GET /dashboard/popularity` |
+        | `feed` | `GET /dashboard/feed` |
+        | `backups` | `GET /system/backups` |
+        | `updates` | `GET /gpm/updates` |
+        | `reports` | `GET /systeminfo` |
+        | `widgets` | `GET /dashboard/widgets` |
+        | `recent_pages` | `GET /pages?sort=modified&order=desc&per_page=8&fields=summary` (plus `editable=true` with `?recent_pages=editable`) |
+
+        A part the caller may not read, or one that fails, is left out of `data` and reported under the same key in `errors` with the status and title its own endpoint would have answered with (for example `backups` needs `api.system.backup`). One failing part never fails the response. `errors` is always present, as an empty object when every part succeeded.
+
+        Only the first load of the dashboard uses this; refreshes (the Refresh button, invalidations) go to the individual endpoints, which also take their `force`/`flush` options.
+
+        Requires `api.access`.
+      parameters:
+        - name: recent_pages
+          in: query
+          required: false
+          description: "`editable` lists only pages the caller can edit in `recent_pages`, as `GET /pages?editable=true` does."
+          schema:
+            type: string
+            enum: [editable]
+      responses:
+        "200":
+          description: Dashboard payload returned. Parts that failed are listed in `errors`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminNextDashboard"
+              example:
+                data:
+                  feed:
+                    feed: []
+                    last_checked: "2026-11-11T09:00:00+00:00"
+                  recent_pages: []
+                errors:
+                  backups:
                     status: 403
                     title: Forbidden
         "401":
@@ -11390,6 +12314,28 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+    delete:
+      operationId: resetAdminNextSitePreferences
+      tags: [Admin Next]
+      summary: Reset site defaults to the ones Admin2 ships with
+      description: |
+        Clears `ui.defaults` and `ui.settings` in `user/config/admin-next.yaml`, so every site default (appearance, pages, editor, language, auto-save, collaboration, menubar links) falls back to its built-in value. Backs the "Reset to Admin2 defaults" action in Admin Next. Branding (`ui.branding`) and each user's own overrides are not touched.
+
+        Requires super-admin (`admin.super`, subject to the API-key scope cap). Demo accounts are refused. Returns the full resolved payload.
+      responses:
+        "200":
+          description: Site defaults cleared; resolved preferences returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PreferencesPayload"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /admin-next/branding:
     patch:
@@ -11537,7 +12483,7 @@ paths:
       description: |
         Returns a map of custom blueprint field type to the package that provides its Admin Next web component, so Admin Next can fill its field registry at startup. Enabled plugins and all installed themes are scanned for `admin-next/fields/*.js`. When two packages ship the same type, the later one wins (themes are scanned after plugins).
 
-        Use `kind` and `slug` to build the script URL: `/gpm/{kind}/{slug}/field/{type}` or the bundle at `/gpm/{kind}/{slug}/fields`. When nothing is registered the map is serialized as an empty array (`[]`).
+        Use `kind` and `slug` to build the script URL: `/gpm/{kind}/{slug}/field/{type}` or the bundle at `/gpm/{kind}/{slug}/fields`, or the public module `/admin-next/modules/{kind}/{slug}/field/{type}?tag=...&v=...` with the entry's `v`. When nothing is registered the map is serialized as an empty array (`[]`).
 
         Requires `api.access`, the same as the field scripts it points to: Admin Next loads it at startup for every account, including editors who cannot manage packages.
       responses:
@@ -11557,9 +12503,11 @@ paths:
                   seo-magic-preview:
                     slug: seo-magic
                     kind: plugins
+                    v: 6a0f3c21-4f2e
                   color-swatch:
                     slug: quark
                     kind: themes
+                    v: 69f8a0b2-1c40
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -12002,6 +12950,19 @@ components:
         minimum: 1
         default: 20
 
+    pageResource:
+      name: resource
+      in: query
+      description: |
+        Set to `page` to make the whole route name the page itself. Without
+        it, a route ending like a page sub-resource (`blog/media`,
+        `ref/languages`, `a/compare`, `a/neighbors`, `a/media/x/meta`) is
+        matched as that sub-resource of the parent page instead. Admin2 always
+        sends it.
+      schema:
+        type: string
+        enum: [page]
+
     pageRoute:
       name: route
       in: path
@@ -12229,6 +13190,24 @@ components:
         type: string
       example: seo-magic-preview
 
+    AdminModuleTag:
+      name: tag
+      in: query
+      required: true
+      description: Element tag the module defines, written into the line put in front of it. Must be a custom element name in ASCII lowercase (`^[a-z][a-z0-9._]*-[a-z0-9._-]*$`, at most 128 characters).
+      schema:
+        type: string
+      example: grav-crosspost--page
+
+    AdminModuleVersion:
+      name: v
+      in: query
+      required: false
+      description: The module's version from its registry entry. When it matches the file, the response can be cached for a year.
+      schema:
+        type: string
+      example: 6a0f3c21-4f2e
+
     ExtensionScriptIfNoneMatch:
       name: If-None-Match
       in: header
@@ -12398,6 +13377,30 @@ components:
             type: string
             description: Raw JavaScript source defining the custom element.
 
+    AdminModuleJs:
+      description: The module source with its element tag line in front.
+      headers:
+        ETag:
+          description: Stat-based validator `"{mtime-hex}-{size-hex}"`, the same value as `v`.
+          schema:
+            type: string
+        Cache-Control:
+          description: "`public, max-age=31536000, immutable` when `v` matches the file, otherwise `no-cache`."
+          schema:
+            type: string
+        X-Content-Type-Options:
+          description: Always `nosniff`.
+          schema:
+            type: string
+      content:
+        text/javascript:
+          schema:
+            type: string
+          example: |
+            window.__GRAV_PAGE_TAG = "grav-crosspost--page";
+            class CrosspostPage extends HTMLElement { /* ... */ }
+            customElements.define(window.__GRAV_PAGE_TAG, CrosspostPage);
+
     ExtensionScriptFieldBundle:
       description: Map of field type to JavaScript source (not wrapped in the `data` envelope).
       headers:
@@ -12488,6 +13491,8 @@ components:
                 additionalProperties:
                   oneOf:
                     - type: string
+                    - type: number
+                    - type: boolean
                     - type: array
                       items:
                         type: string
@@ -12497,9 +13502,13 @@ components:
                   for a `tags` field) clears a field. A `tags` field accepts an
                   array of strings, or a comma-separated string. A `select`
                   field accepts only one of its `options` keys (or an empty
-                  string); any other value is rejected with a 422. A bare
-                  `{key: value}` object (without the `fields` wrapper) is also
-                  accepted.
+                  string); any other value is rejected with a 422. A `number`
+                  field takes a number, bounded by the field's `min`/`max`; a
+                  `date` field takes a `YYYY-MM-DD` string; a `boolean` field
+                  takes a boolean, and `false` clears the key. A field marked
+                  `required` cannot be sent empty, though leaving it out of the
+                  map leaves the stored value alone. A bare `{key: value}` object
+                  (without the `fields` wrapper) is also accepted.
                 example:
                   alt: A dog running on the beach
                   title: Beach Day
@@ -12537,7 +13546,7 @@ components:
                 example: Alt Text
               type:
                 type: string
-                enum: [text, textarea, tags, select]
+                enum: [text, textarea, tags, pages, select, number, date, boolean]
                 example: text
               options:
                 type: object
@@ -12550,13 +13559,35 @@ components:
                   generated: AI generated
                   altered: AI altered
                   none: No AI
+              min:
+                type: number
+                description: |
+                  Only present on a `number` field: the smallest accepted value.
+                example: 0
+              max:
+                type: number
+                description: |
+                  Only present on a `number` field: the largest accepted value.
+                example: 10
+              required:
+                type: boolean
+                description: |
+                  Only present (as `true`) on a field that a save cannot empty.
+                  Leaving the key out of a write still leaves the stored value
+                  alone.
+                example: true
               value:
                 description: |
-                  A string for `text`/`textarea`/`select` fields, or an array of
-                  strings for a `tags` field. A `select` value is one of its
-                  `options` keys, or an empty string.
+                  A string for `text`/`textarea`/`select` fields, a `YYYY-MM-DD`
+                  string for a `date` field, a number for a `number` field, a
+                  boolean for a `boolean` field, or an array of strings for a
+                  `tags` field (page routes for a `pages` field). A `select` value is one of its `options` keys, or
+                  an empty string. A stored value that does not fit its field's
+                  type is returned as-is.
                 oneOf:
                   - type: string
+                  - type: number
+                  - type: boolean
                   - type: array
                     items:
                       type: string
@@ -12741,7 +13772,59 @@ components:
           type: string
           description: "Optional API path returning `{count: N}`, fetched by the admin to show a live badge that overrides `badge`."
           example: /my-plugin/badge
+        placement:
+          type: string
+          enum: [main, footer]
+          default: main
+          description: "`footer` shows the item in the sidebar's bottom group, above Settings, for site-wide tools such as a trash (Admin2 2.2.3 and later). Footer items aren't part of the arrangeable list."
+        children:
+          type: array
+          description: Shortcuts shown under this item, which a user can fold away or hide when they customize the sidebar. Children the user is not authorized for (their own `authorize`) are left out, and the key is absent when none remain.
+          items:
+            $ref: "#/components/schemas/SidebarChild"
       additionalProperties: true
+
+    PageDeleteUndo:
+      type: object
+      description: An action that undoes a page delete, attached by a plugin through `onApiPageDeleted`. The client sends it to this API to restore what was deleted.
+      required: [method, endpoint]
+      properties:
+        method:
+          type: string
+          example: POST
+        endpoint:
+          type: string
+          description: API path (relative to the API base, never a full URL).
+          example: /revisions-pro/trash/20261027-175708-b358ae091c/restore
+        body:
+          type: object
+          additionalProperties: true
+          description: Optional JSON body to send with the request.
+        label:
+          type: string
+          description: Optional button label.
+          example: Undo
+
+    SidebarChild:
+      type: object
+      required: [id, label, route]
+      properties:
+        id:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{1,48}$"
+          description: Unique within its item. A sidebar layout names it `plugin:<item id>/<child id>`.
+          example: orders
+        label:
+          type: string
+          example: Orders
+        route:
+          type: string
+          description: Admin route, which may carry a `#` part for a plugin page's own screens.
+          example: "/plugin/kahunacart#/orders"
+        icon:
+          type: string
+          description: Optional Font Awesome icon name.
+          example: receipt
 
     # -- MCP Tool --------------------------------------------------------------
     McpTool:
@@ -12899,6 +13982,11 @@ components:
           type: boolean
           description: Whether the plugin ships `admin-next/pages/{slug}.js`. Always set by the server.
           example: false
+        v:
+          type: string
+          nullable: true
+          description: "Version of `admin-next/pages/{slug}.js` (its mtime and size in hex, as in its ETag) when `has_custom_component` is true, otherwise `null`. Pass it as `v` to `/admin-next/modules/plugins/{slug}/page` to get a URL that can be cached for a year."
+          example: 6a0f3c21-4f2e
         settings_route:
           type: string
           description: Hash route inside the page where this plugin's settings are drawn (e.g. `#settings`). Only kept when it starts with `#`.
@@ -13134,6 +14222,21 @@ components:
           items:
             type: string
           example: [en, fr]
+        uuid:
+          type: string
+          nullable: true
+          description: |
+            The page folder's permanent id (Grav 2.2.15 and later, when a
+            plugin or `system.pages.uuid` turns page ids on). It survives
+            renames and moves. Null when the folder has no id.
+          example: 7808eb41-bf20-44b5-a07e-f9c89fbb470d
+        delete_recoverable:
+          type: boolean
+          description: |
+            Whether a plugin keeps deleted pages so they can be restored (it
+            says so through `onApiPageDeleteInfo`), so a client can word its
+            delete confirmation accordingly.
+          example: false
         permissions:
           type: object
           description: |
@@ -13156,6 +14259,19 @@ components:
               description: Falls back to `update` when the page states no publish rule.
             list:
               type: boolean
+            media:
+              type: boolean
+              description: |
+                May change this page's media (upload, delete, edit metadata):
+                a super admin, or an account with `api.media.write` that the
+                page's rules also allow — its own `media` rule, or that
+                block's `update` rule where it says nothing about media, or
+                `api.pages.write` where it has rules that grant neither. A page
+                with no rules needs only `api.media.write`, so this can be true
+                where `update` is false. Only on single-page responses
+                (`GET /pages/{route}` and writes), not on listing rows. A
+                client built for an older API, which omits it, falls back to
+                `update`.
           example:
             create: false
             read: true
@@ -13163,6 +14279,7 @@ components:
             delete: true
             publish: true
             list: true
+            media: true
       required:
         - route
         - slug
@@ -13320,9 +14437,11 @@ components:
         permissions:
           type: object
           description: |
-            What the caller may do to this page: the account's `api.pages.*`
+            The caller's capabilities on this page: the account's `api.pages.*`
             permissions with the page's own `header.permissions` rules
-            applied on top.
+            applied on top. The same object, under the same `permissions` key,
+            as on `GET /pages/{route}`. Present on every list row, including
+            pages the caller may only read and `ancestor_only` rows.
           properties:
             create:
               type: boolean
@@ -13336,6 +14455,21 @@ components:
               type: boolean
             list:
               type: boolean
+        ancestor_only:
+          type: boolean
+          description: |
+            True for a folder-listing row kept only as the way down to a page
+            below it: the caller may not read or list this page (or, with
+            `editable=true`, may not update it), but may read and list (or
+            update) a page somewhere below. A client should let the row be
+            expanded but not opened, unless `permissions.read` is true (a page
+            the caller may read but not update, under `editable=true`), which
+            opens like any other. A row the caller can't read carries only
+            `route`, `raw_route`, `parent_route`, `slug`, `title`, `menu`,
+            `order`, `has_children`, `permissions` (the real ones) and
+            `ancestor_only`; one they can read is a full row.
+            False on every other row, and always false in a flat listing.
+          example: false
       required:
         - route
         - slug
@@ -13430,6 +14564,16 @@ components:
             height:
               type: integer
               example: 1080
+        retina:
+          type: array
+          items:
+            type: integer
+          description: |
+            Scales of the `@Nx` retina files saved next to this image, which
+            Grav uses for its srcset and which the listing shows as this one
+            image (`photo@2x.jpg` and `photo@3x.jpg` give `[2, 3]`). Only
+            present when there are some.
+          example: [2, 3]
         modified:
           type: string
           format: date-time
@@ -13483,6 +14627,13 @@ components:
             is waiting; `email` keeps the old address until the link mailed to
             this one is opened. See `PATCH /users/{username}`.
           example: new-address@example.com
+        has_password:
+          type: boolean
+          description: |
+            Whether the account has a password of its own. An account created
+            by a sign-in service may not, and then changing your own password
+            needs no `current_password`. Only on single-user responses.
+          example: true
         fullname:
           type: string
           nullable: true
@@ -14181,9 +15332,10 @@ components:
         and `twofa_secret` are ignored here: two-factor state only changes through
         the `/users/{username}/2fa` endpoints, which check a code. `state` and
         `access` require `api.users.write` (403 when sent without it).
-        `groups` requires a super admin (403 otherwise). Changing the password
-        or disabling the account invalidates every outstanding API token for
-        that account.
+        `groups` requires a super admin (403 otherwise). Changing your own
+        `password` also needs `current_password` (see `PATCH
+        /users/{username}`). Changing the password or disabling the account
+        invalidates every outstanding API token for that account.
       properties:
         email:
           type: string
@@ -14213,7 +15365,18 @@ components:
         password:
           type: string
           format: password
-          description: New password. Only set if a non-empty value is provided.
+          description: |
+            New password. Only set if a non-empty value is provided. It must
+            meet the password policy from `GET /auth/password-policy`.
+        current_password:
+          type: string
+          format: password
+          writeOnly: true
+          description: |
+            Your current password, required with `password` when you change
+            your own and the account has one (422 when it is missing or
+            wrong, 429 after too many wrong ones). Ignored when an admin sets
+            someone else's password, and never stored.
         access:
           type: object
           additionalProperties: true
@@ -14591,6 +15754,12 @@ components:
           nullable: true
           description: Error message from the last run, or `null` if successful.
           example: null
+        runnable:
+          type: boolean
+          description: >
+            Whether the job can be run from the admin on this host. A job that
+            calls a PHP function always can; a command job needs `proc_open`.
+          example: true
       required:
         - id
         - command
@@ -14991,7 +16160,12 @@ components:
               description: Whether this is a demo account whose writes are blocked.
             writable:
               type: array
-              description: Routes a demo account may still write to. Empty for normal accounts.
+              description: What a demo account may change, with each shorthand (api.pages.write, api.media.write, api.config.write) included whenever any of its finer grants is. Empty for normal accounts and read-only demos.
+              items:
+                type: string
+            grants:
+              type: array
+              description: The finer grants a demo account holds, with every shorthand spelled out (api.pages.create, api.pages.update, api.pages.delete, api.media.upload, api.media.update, api.media.delete, api.config.site, api.config.plugins, api.config.themes). Empty for normal accounts.
               items:
                 type: string
             reset_interval:
@@ -15003,6 +16177,35 @@ components:
               description: Seconds until the next demo reset; null for normal accounts.
       required: [username, super_admin, access]
 
+    Passkey:
+      type: object
+      properties:
+        id:
+          type: string
+          description: The credential id, base64url.
+        name:
+          type: string
+          example: 1Password
+        created:
+          type: integer
+          nullable: true
+          description: Unix time it was added.
+        last_used:
+          type: integer
+          nullable: true
+          description: Unix time it last signed in.
+        synced:
+          type: boolean
+          description: Whether it syncs between devices (1Password, iCloud Keychain, Google).
+    PasskeyCeremony:
+      type: object
+      properties:
+        ticket:
+          type: string
+          description: Send back with the browser's answer. Works once, for five minutes.
+        options:
+          type: object
+          description: WebAuthn options, binary fields base64url.
     AuthTokenPairWithUser:
       description: A JWT token pair plus the profile of the user it was issued to.
       allOf:
@@ -15475,6 +16678,16 @@ components:
           type: integer
           description: Unix epoch seconds.
           example: 1758441600
+        template:
+          type: string
+          nullable: true
+          description: The template the block happened in, from the same block's line in `logs/security.log`. Null when the log doesn't have it.
+          example: partials/teams.html.twig
+        partial:
+          type: string
+          nullable: true
+          description: Set when the block happened in a theme or plugin template that the page's content includes. Trusting it with `POST /reports/twig-content/trusted-partial` is the fix, and `allowlist` is null.
+          example: partials/teams.html.twig
         allowlist:
           type: object
           allOf:
@@ -15726,6 +16939,43 @@ components:
           nullable: true
           enum: ["", create-new, edit, list]
           description: What Flex editors do after saving. Empty string follows the directory blueprint.
+        sidebarLayout:
+          $ref: "#/components/schemas/PreferencesSidebarLayout"
+        sidebarFolded:
+          type: array
+          nullable: true
+          maxItems: 200
+          items:
+            type: string
+          description: Plugin items (`plugin:<id>`) whose shortcuts are folded away under them in the sidebar. Ids must match `[A-Za-z0-9_.:/-]{1,128}`; others and duplicates are dropped.
+
+    PreferencesSidebarLayout:
+      type: object
+      nullable: true
+      description: |
+        Order and visibility of the Admin Next sidebar, by item id: core items by name (`dashboard`, `configuration`, `users`, `pages`, `media`, `plugins`, `themes`, `translations`, `tools`), plugin items as `plugin:<id>`, and `divider` for the line between groups. An empty `order` keeps the built-in order. Items missing from `order` keep their built-in place, and new plugin items go last. Hiding an item only removes it from the sidebar; permissions still decide what a user can open. `shortcuts` holds the children picked to show under a plugin item, keyed by `plugin:<id>`; an item missing from it shows the children its plugin marks `default`. Ids must match `[A-Za-z0-9_.:/-]{1,128}` (child ids `[A-Za-z0-9_-]{1,48}`); others and duplicates are dropped.
+      properties:
+        order:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+          example: [dashboard, "plugin:kahunacart", pages, configuration]
+        hidden:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+          example: [translations, "plugin:seo-magic"]
+        shortcuts:
+          type: object
+          additionalProperties:
+            type: array
+            maxItems: 200
+            items:
+              type: string
+          example:
+            "plugin:kahunacart": [orders, products, customers]
 
     PreferencesSiteSettings:
       type: object
@@ -15890,6 +17140,19 @@ components:
                 $ref: "#/components/schemas/CustomFieldProvider"
             languages:
               $ref: "#/components/schemas/LanguageInfo"
+            environments:
+              type: object
+              description: Same as the `data` of `GET /system/environments`.
+              properties:
+                detected:
+                  type: string
+                  example: localhost
+                environments:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/EnvironmentEntry"
+            stats:
+              $ref: "#/components/schemas/DashboardStats"
             translations:
               type: object
               required: [lang, checksum]
@@ -15917,6 +17180,53 @@ components:
                 type: string
                 example: Forbidden
 
+    AdminNextDashboard:
+      type: object
+      description: Response of `GET /admin-next/dashboard`. Every member of `data` is optional; a part that is missing is listed in `errors`.
+      required: [data, errors]
+      properties:
+        data:
+          type: object
+          properties:
+            system_info:
+              $ref: "#/components/schemas/SystemInfo"
+            notifications:
+              type: object
+              description: Same as the `data` of `GET /dashboard/notifications`.
+            popularity:
+              type: object
+              description: Same as the `data` of `GET /dashboard/popularity`.
+            feed:
+              type: object
+              description: Same as the `data` of `GET /dashboard/feed`.
+            backups:
+              description: Same as the `data` of `GET /system/backups`.
+            updates:
+              type: object
+              description: Same as the `data` of `GET /gpm/updates`.
+            reports:
+              type: object
+              description: Same as the `data` of `GET /systeminfo`.
+            widgets:
+              $ref: "#/components/schemas/DashboardWidgetsResult"
+            recent_pages:
+              type: array
+              description: Same as the `data` of `GET /pages` with the query listed above.
+              items:
+                type: object
+        errors:
+          type: object
+          description: Parts that were left out of `data`, keyed by part name.
+          additionalProperties:
+            type: object
+            required: [status, title]
+            properties:
+              status:
+                type: integer
+                example: 403
+              title:
+                type: string
+                example: Forbidden
     PreferencesPayload:
       type: object
       description: The full resolved Admin Next preferences payload.
@@ -15981,6 +17291,11 @@ components:
           pluginsViewMode: cards
           themesViewMode: cards
           flexAfterSave: ""
+          sidebarLayout:
+            order: []
+            hidden: []
+            shortcuts: {}
+          sidebarFolded: []
         site_settings:
           autoSaveEnabled: false
           autoSaveToolbarUndo: true
@@ -16049,6 +17364,15 @@ components:
         order:
           type: integer
           description: Effective sort position (ascending).
+        scriptUrl:
+          type: string
+          description: Plugin widgets only. API path of the widget's script, usually `/gpm/plugins/{slug}/widget-script`.
+          example: /gpm/plugins/views/widget-script
+        v:
+          type: string
+          nullable: true
+          description: "Plugin widgets whose `scriptUrl` is `/gpm/plugins/{slug}/widget-script` only. Version of the module, its file's mtime and size in hex (`{mtime-hex}-{size-hex}`, as in its ETag). Pass it as `v` to `/admin-next/modules/...` to get a URL that can be cached for a year. `null` when the file is missing."
+          example: 6a0f3c21-4f2e
       additionalProperties: true
 
     DashboardWidgetLayoutEntry:
@@ -16147,6 +17471,11 @@ components:
           type: string
           enum: [plugins, themes]
           description: Package kind, used in the script URL `/gpm/{kind}/{slug}/field/{type}`.
+        v:
+          type: string
+          nullable: true
+          description: "Version of the module, its file's mtime and size in hex (`{mtime-hex}-{size-hex}`, as in its ETag). Pass it as `v` to `/admin-next/modules/...` to get a URL that can be cached for a year. `null` when the file is missing."
+          example: 6a0f3c21-4f2e
 
     EditorToolbarButton:
       type: object
@@ -16199,6 +17528,11 @@ components:
           type: string
           description: Owning plugin slug; its script is served by `/gpm/plugins/{plugin}/widget-script`.
           example: ai-pro
+        v:
+          type: string
+          nullable: true
+          description: "Version of the module, its file's mtime and size in hex (`{mtime-hex}-{size-hex}`, as in its ETag). Pass it as `v` to `/admin-next/modules/...` to get a URL that can be cached for a year. `null` when the file is missing. Added by the server unless the plugin set it."
+          example: 6a0f3c21-4f2e
         label:
           type: string
         icon:
@@ -16229,6 +17563,11 @@ components:
           type: string
           description: Owning plugin slug; its script is served by `/gpm/plugins/{plugin}/panel-script`.
           example: revisions-pro
+        v:
+          type: string
+          nullable: true
+          description: "Version of the module, its file's mtime and size in hex (`{mtime-hex}-{size-hex}`, as in its ETag). Pass it as `v` to `/admin-next/modules/...` to get a URL that can be cached for a year. `null` when the file is missing. Added by the server unless the plugin set it."
+          example: 6a0f3c21-4f2e
         label:
           type: string
         icon:

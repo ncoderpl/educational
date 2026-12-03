@@ -15,20 +15,26 @@ use Grav\Common\Page\Page;
 use Grav\Common\Page\PageOrdering;
 use Grav\Common\Security;
 use Grav\Framework\Flex\FlexDirectory;
+use Grav\Plugin\Api\Demo\DemoPolicy;
 use Grav\Plugin\Api\Exceptions\ApiException;
+use Grav\Plugin\Api\Exceptions\DemoModeException;
 use Grav\Plugin\Api\Exceptions\NotFoundException;
 use Grav\Plugin\Api\Exceptions\TwigContentForbiddenException;
 use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Exceptions\ForbiddenException;
 use Grav\Plugin\Api\Auth\JwtAuthenticator;
 use Grav\Plugin\Api\FlexBackend;
+use Grav\Plugin\Api\PageAclIndex;
+use Grav\Plugin\Api\PageListVisibility;
 use Grav\Plugin\Api\Response\ApiResponse;
 use Grav\Plugin\Api\Serializers\MediaSerializer;
 use Grav\Plugin\Api\Serializers\PageSerializer;
 use Grav\Plugin\Api\Services\ModularTemplates;
+use Grav\Plugin\Api\Services\PageTemplate;
 use Grav\Plugin\Api\Services\ThumbnailService;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use RocketTheme\Toolbox\Event\Event;
 use RocketTheme\Toolbox\File\MarkdownFile;
 
 class PagesController extends AbstractApiController
@@ -37,6 +43,12 @@ class PagesController extends AbstractApiController
     private const PERMISSION_READ = 'api.pages.read';
     private const PERMISSION_WRITE = 'api.pages.write';
 
+    /** @var array{data: array<string, mixed>, language: string, root: string}|null see snapshotAclIndex() */
+    private ?array $aclSnapshot = null;
+
+    /** The page-rules index stamp this request's last write set, see clearPagesCache(). */
+    private ?string $aclGeneration = null;
+
     /**
      * The order prefix of a page folder, as core strips it before it reads the
      * slug (PAGE_ORDER_PREFIX_REGEX in Grav\Common\Page\Page, repeated here
@@ -44,8 +56,15 @@ class PagesController extends AbstractApiController
      */
     private const ORDER_PREFIX_REGEX = '/^[0-9]+\./u';
 
-    private const ALLOWED_FILTERS = ['published', 'template', 'routable', 'visible', 'parent', 'children_of', 'root'];
+    private const ALLOWED_FILTERS = ['published', 'template', 'routable', 'visible', 'parent', 'children_of', 'root', 'editable'];
     private const ALLOWED_SORT_FIELDS = ['date', 'title', 'slug', 'modified', 'order', 'default'];
+
+    /**
+     * What an `ancestor_only` row keeps: enough for a tree to label it, place
+     * it, number a drop next to it and open it, and nothing else of a page the
+     * caller may not read (getgrav/grav-plugin-admin2#209).
+     */
+    private const ANCESTOR_ONLY_FIELDS = ['route', 'raw_route', 'parent_route', 'slug', 'title', 'menu', 'order', 'has_children'];
 
     private readonly PageSerializer $serializer;
     private readonly ModularTemplates $templates;
@@ -85,6 +104,7 @@ class PagesController extends AbstractApiController
     private function indexViaFlex(ServerRequestInterface $request, FlexDirectory $directory): ResponseInterface
     {
         $filters = $this->getFilters($request, self::ALLOWED_FILTERS);
+        $visibility = $this->listVisibility($request, $filters);
         $sorting = $this->getSorting($request, self::ALLOWED_SORT_FIELDS);
         $pagination = $this->getPagination($request);
         $query = $request->getQueryParams();
@@ -95,15 +115,15 @@ class PagesController extends AbstractApiController
 
         // 'default' sort with children_of: use native page ordering
         if ($sortField === 'default' && isset($filters['children_of'])) {
-            return $this->indexViaDefaultSort($request, $filters['children_of'], $filters, $pagination, $search);
+            return $this->indexViaDefaultSort($request, $filters['children_of'], $filters, $pagination, $search, $visibility);
         }
         if ($sortField === 'default') {
             $sortField = 'order';
             $sortOrder = 'asc';
         }
 
-        // Start with full collection
-        $collection = $directory->getCollection();
+        // Start with full collection, in the language the request asked for
+        $collection = $this->flexPages($directory, self::requestedLanguage($request));
 
         // Apply search
         if ($search !== null) {
@@ -124,6 +144,7 @@ class PagesController extends AbstractApiController
             // A folder listing (children_of, or root=true) only tests that
             // folder's own children, not every page on the site.
             $source = $collection;
+            $pageFilters = $filters;
             $folderParent = $filters['children_of'] ?? (
                 isset($filters['root']) && filter_var($filters['root'], FILTER_VALIDATE_BOOLEAN) ? '/' : null
             );
@@ -131,12 +152,15 @@ class PagesController extends AbstractApiController
                 $folder = $this->flexFolderChildren($directory, $collection, $folderParent);
                 if ($folder !== null) {
                     $source = $collection->select($folder['keys']);
+                    // These are the folder's own children, so children_of holds
+                    // for each of them without asking every child for its parent.
+                    unset($pageFilters['children_of']);
                 }
             }
 
             $filtered = [];
             foreach ($source as $page) {
-                if ($page instanceof PageInterface && $this->matchesFilters($page, $filters)) {
+                if ($page instanceof PageInterface && $this->matchesFilters($page, $pageFilters)) {
                     $filtered[$page->getKey()] = $page;
                 }
             }
@@ -167,11 +191,13 @@ class PagesController extends AbstractApiController
             }
         }
 
+        [$items, $ancestorOnly] = $this->applyVisibility($visibility, $items, $filters);
+
         $total = count($items);
         $locatedAt = $this->applyLocate($items, $pagination, $query['locate'] ?? null);
         $slice = array_slice($items, $pagination['offset'], $pagination['limit']);
 
-        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)));
+        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)), $visibility, $ancestorOnly);
 
         return ApiResponse::paginated(
             data: $data,
@@ -192,6 +218,7 @@ class PagesController extends AbstractApiController
         $this->enablePages();
 
         $filters = $this->getFilters($request, self::ALLOWED_FILTERS);
+        $visibility = $this->listVisibility($request, $filters);
         $sorting = $this->getSorting($request, self::ALLOWED_SORT_FIELDS);
         $pagination = $this->getPagination($request);
         $search = self::searchTerm($request->getQueryParams());
@@ -200,7 +227,7 @@ class PagesController extends AbstractApiController
         $sortOrder = $sorting['sort'] ? $sorting['order'] : 'desc';
 
         if ($sortField === 'default' && isset($filters['children_of'])) {
-            return $this->indexViaDefaultSort($request, $filters['children_of'], $filters, $pagination, $search);
+            return $this->indexViaDefaultSort($request, $filters['children_of'], $filters, $pagination, $search, $visibility);
         }
         if ($sortField === 'default') {
             $sortField = 'order';
@@ -211,11 +238,13 @@ class PagesController extends AbstractApiController
         $allPages = $this->collectAndFilterPages($this->candidatePages($pages, $filters), $filters, $search);
         $allPages = $this->sortPages($allPages, $sortField, $sortOrder);
 
+        [$allPages, $ancestorOnly] = $this->applyVisibility($visibility, $allPages, $filters);
+
         $total = count($allPages);
         $locatedAt = $this->applyLocate($allPages, $pagination, $request->getQueryParams()['locate'] ?? null);
         $slice = array_slice($allPages, $pagination['offset'], $pagination['limit']);
 
-        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)));
+        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)), $visibility, $ancestorOnly);
 
         return ApiResponse::paginated(
             data: $data,
@@ -240,6 +269,7 @@ class PagesController extends AbstractApiController
 
             $route = $this->getRouteParam($request, 'route');
             $page = $this->findPageOrFail('/' . $route, $request, self::PERMISSION_READ);
+            $page = $this->withTranslationOnDisk($page, '/' . $route);
             $this->authorizePageAction($request, $page, 'read', self::PERMISSION_READ);
 
             // If the page already has process.twig:true, the same gate that
@@ -247,6 +277,7 @@ class PagesController extends AbstractApiController
             // the editor view to a user who can't save it is misleading; let
             // Admin Next show the toast on the show() failure instead.
             $this->guardTwigContent($request, $page, []);
+            $this->loadForEditing($page);
 
             $query = $request->getQueryParams();
             $summary = filter_var($query['summary'] ?? false, FILTER_VALIDATE_BOOLEAN);
@@ -272,11 +303,24 @@ class PagesController extends AbstractApiController
             // make every If-Match on a later PATCH mismatch (see pageEtag()).
             $etag = $this->pageEtag($page, $data);
             $data['permissions'] = $this->pageCapabilities($request, $page);
+            $data['delete_recoverable'] = $this->deleteRecoverable($request);
 
             return $this->respondWithEtag($data, etag: $etag);
         } finally {
             $this->restoreLanguage($previousLang);
         }
+    }
+
+    /**
+     * Tell plugins a page has been loaded to be edited, with the event classic
+     * admin fires through flex-objects (`onAdminObjectGet`). A plugin that keeps
+     * part of a page's frontmatter outside its .md file, like mega-frontmatter,
+     * merges it back in here, so the editor shows it, the ETag covers it, and a
+     * new translation copies it.
+     */
+    private function loadForEditing(PageInterface $page): void
+    {
+        $this->fireAdminEvent('onAdminObjectGet', ['object' => $page]);
     }
 
     /**
@@ -323,9 +367,14 @@ class PagesController extends AbstractApiController
      * A page that its parent's listing leaves out (a folder with no content
      * file) gets `index: -1` and no previous or next sibling.
      *
-     * Pages the caller can't read on their own route are left out before any
-     * of that is worked out: the parent comes back null, prev/next are the
-     * nearest readable siblings, and index/total count only readable ones.
+     * Only the pages the parent's folder listing returns as normal rows count
+     * (getgrav/grav-plugin-admin2#209): pages the caller may read and list,
+     * and with `?editable=true` only the ones they may also update. A row the
+     * listing keeps as `ancestor_only` is skipped, as it can't be opened, so
+     * prev/next are the nearest such siblings, index/total count only them,
+     * and first_child is the first such child. The parent comes back when the
+     * caller may read and list it, and null otherwise; under `editable=true`
+     * a parent they can't update is still returned, flagged `ancestor_only`.
      */
     public function neighbors(ServerRequestInterface $request): ResponseInterface
     {
@@ -338,25 +387,29 @@ class PagesController extends AbstractApiController
             $page = $this->findPageOrFail('/' . $route, $request, self::PERMISSION_READ);
             $this->authorizePageAction($request, $page, 'read', self::PERMISSION_READ);
 
+            $editableOnly = filter_var($request->getQueryParams()['editable'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $visibility = $this->pageVisibility($request, $editableOnly);
+
             $parent = $page->parent();
             if ($parent !== null && $parent->root()) {
                 $parent = null;
             }
             $parentRoute = $parent !== null ? (string) $parent->rawRoute() : '/';
 
-            // Only pages the caller could open on their own route count: a
-            // read grant on this one page doesn't reveal the pages around it,
-            // and prev/next skip past a hidden sibling instead of stopping (#48).
-            $readable = fn (array $pages): array => array_values(array_filter(
+            // Only pages the caller could open from the listing count: a read
+            // grant on this one page doesn't reveal the pages around it, and
+            // prev/next skip past a hidden sibling instead of stopping (#48).
+            $listed = static fn (array $pages): array => array_values(array_filter(
                 $pages,
-                fn (PageInterface $candidate): bool => $this->canReadPage($request, $candidate),
+                static fn (PageInterface $candidate): bool => $visibility->matches($candidate),
             ));
 
-            if ($parent !== null && !$this->canReadPage($request, $parent)) {
+            if ($parent !== null && !$visibility->isVisible($parent)) {
                 $parent = null;
             }
 
-            $siblings = $readable($this->defaultOrderedChildren(['children_of' => $parentRoute]));
+            $lang = self::requestedLanguage($request);
+            $siblings = $listed($this->defaultOrderedChildren(['children_of' => $parentRoute], null, $lang));
             $index = -1;
             foreach ($siblings as $position => $sibling) {
                 if ($sibling->path() === $page->path()) {
@@ -365,13 +418,13 @@ class PagesController extends AbstractApiController
                 }
             }
 
-            $children = $readable($this->defaultOrderedChildren(['children_of' => (string) $page->rawRoute()]));
+            $children = $listed($this->defaultOrderedChildren(['children_of' => (string) $page->rawRoute()], null, $lang));
 
             return ApiResponse::create([
-                'parent' => $this->summaryRow($request, $parent),
-                'prev' => $index > 0 ? $this->summaryRow($request, $siblings[$index - 1]) : null,
-                'next' => $index >= 0 ? $this->summaryRow($request, $siblings[$index + 1] ?? null) : null,
-                'first_child' => $this->summaryRow($request, $children[0] ?? null),
+                'parent' => $this->summaryRow($request, $parent, $visibility, $parent !== null && !$visibility->matches($parent)),
+                'prev' => $index > 0 ? $this->summaryRow($request, $siblings[$index - 1], $visibility) : null,
+                'next' => $index >= 0 ? $this->summaryRow($request, $siblings[$index + 1] ?? null, $visibility) : null,
+                'first_child' => $this->summaryRow($request, $children[0] ?? null, $visibility),
                 'index' => $index,
                 'total' => count($siblings),
             ]);
@@ -384,14 +437,24 @@ class PagesController extends AbstractApiController
      * One page serialized exactly like a `GET /pages?fields=summary` row,
      * including the caller's per-page permissions, or null for no page.
      */
-    private function summaryRow(ServerRequestInterface $request, ?PageInterface $page): ?array
-    {
+    private function summaryRow(
+        ServerRequestInterface $request,
+        ?PageInterface $page,
+        ?PageListVisibility $visibility = null,
+        bool $ancestorOnly = false,
+    ): ?array {
         if ($page === null) {
             return null;
         }
 
         $options = ['include_header' => false] + $this->listOptions($request);
-        $rows = $this->attachPageCapabilities($request, [$page], $this->serializer->serializeCollection([$page], $options));
+        $rows = $this->attachPageCapabilities(
+            $request,
+            [$page],
+            $this->serializer->serializeCollection([$page], $options),
+            $visibility,
+            $ancestorOnly ? [PageAclIndex::keyOf($page) => true] : [],
+        );
 
         return $rows[0] ?? null;
     }
@@ -560,6 +623,74 @@ class PagesController extends AbstractApiController
     }
 
     /**
+     * Refuse a route whose segments are not page folder names. The last segment
+     * becomes the new folder, joined onto the parent's path, so `.` or `..`
+     * there would put the page file in the parent's folder or the one above it,
+     * outside the page the request was authorized against. A separator or null
+     * byte has no place in a folder name either, and neither has `|`: it ends
+     * the folder path in a Flex page storage key, so a folder named with one
+     * drops out of the page index and every check that walks it.
+     *
+     * @throws ValidationException
+     */
+    private static function assertPageRoute(string $route, string $field = 'route'): void
+    {
+        $segments = explode('/', trim($route, '/'));
+        $last = (string) end($segments);
+        $invalid = str_contains($route, '\\')
+            || str_contains($route, "\0")
+            || str_contains($last, '|')
+            || ($last !== '' && $last[0] === '.');
+        foreach ($segments as $segment) {
+            if ($segment === '.' || $segment === '..') {
+                $invalid = true;
+            }
+        }
+
+        if ($invalid) {
+            $message = "Invalid route: '{$route}' must be made of page folder names.";
+            throw new ValidationException($message, [['field' => $field, 'message' => $message]]);
+        }
+    }
+
+    /**
+     * Whether a page named `$name` under `$parentRoute` would be a module at
+     * the top level of the site. A module (a `_` slug) is only drawn by the
+     * modular page above it, so one with the site root as its parent is a
+     * folder nothing shows. Slashes and numeric prefixes are ignored, and ''
+     * and '/' both mean the root, so `01._hero` under `/` counts.
+     */
+    private static function isRootModule(string $parentRoute, string $name): bool
+    {
+        $segments = array_filter(
+            array_map(
+                static fn (string $segment): string => self::splitOrderPrefix($segment)[1],
+                explode('/', trim($parentRoute, '/')),
+            ),
+            static fn (string $segment): bool => $segment !== '',
+        );
+        if ($segments !== []) {
+            return false;
+        }
+
+        return str_starts_with(self::splitOrderPrefix(trim($name, '/'))[1], '_');
+    }
+
+    /**
+     * Refuse a module at the top level of the site (see {@see isRootModule()}),
+     * on create, move, copy and reorganize alike.
+     *
+     * @throws ValidationException
+     */
+    private function assertNotRootModule(string $parentRoute, string $name, string $field = 'route'): void
+    {
+        if (self::isRootModule($parentRoute, $name)) {
+            $message = 'A module goes inside a modular page. Pick the page it belongs to as its parent.';
+            throw new ValidationException($message, [['field' => $field, 'message' => $message]]);
+        }
+    }
+
+    /**
      * The page's folder name without its numeric order prefix (`02.typography`
      * gives `typography`). Not slug(): a `slug:` in the frontmatter changes the
      * route but never the folder, so a rename built from slug() turned
@@ -651,6 +782,7 @@ class PagesController extends AbstractApiController
             // whether a page is a module from that slug, so the `_` test below
             // has to see the slug alone (#55). The prefix is kept for the
             // folder name and left out of the route, which never holds it.
+            self::assertPageRoute($route);
             [$routePrefix, $slug] = self::splitOrderPrefix(self::routeBasename($route));
             if ($routePrefix !== '' && $slug === '') {
                 throw new ValidationException("Invalid route: '{$route}' has an order prefix but no page name.");
@@ -659,6 +791,13 @@ class PagesController extends AbstractApiController
             // Modular sub-page convention: folder name starts with `_`.
             if ($kind === 'module' && !str_starts_with($slug, '_')) {
                 $slug = '_' . $slug;
+            }
+
+            // A module is only ever drawn by the modular page above it, so one
+            // at the top level would be a folder nothing shows. Refused whichever
+            // `kind` asked for it, as a `_` slug makes a module either way.
+            if ($kind !== 'folder') {
+                $this->assertNotRootModule($parentRoute, $slug);
             }
             $route = ($parentRoute === '/' ? '' : $parentRoute) . '/' . $slug;
 
@@ -744,6 +883,16 @@ class PagesController extends AbstractApiController
             // mutate the header — reject the create up-front if the request
             // wants process.twig:true and the user isn't allowed.
             $this->guardTwigContent($request, null, $header);
+            $header = $this->demoSafeHeader($request, (array) $header);
+
+            // A page-level `create` grant lets someone without site-wide write
+            // add pages under that parent (getgrav/grav-plugin-admin2#226). When
+            // they may not also publish there, the new page starts unpublished,
+            // so creating can't stand in for publishing.
+            if ($kind !== 'folder' && $parent instanceof PageInterface
+                && !($this->pageCapabilities($request, $parent, false)['publish'] ?? false)) {
+                $header['published'] = false;
+            }
 
             // Fire before event — plugins can modify $header/$content or throw to cancel
             $this->fireEvent('onApiBeforePageCreate', [
@@ -759,6 +908,8 @@ class PagesController extends AbstractApiController
                 'header' => &$header,
                 'data' => $body,
             ]);
+
+            $this->snapshotAclIndex();
 
             if ($kind === 'folder') {
                 // Folder-only page: create the directory with no .md inside.
@@ -792,6 +943,7 @@ class PagesController extends AbstractApiController
             // Re-init pages and fetch the newly created page for serialization
             $this->enablePages(true);
             $newPage = $this->grav['pages']->find($route);
+            $this->refreshAclIndex([$pagePath], [$pagePath]);
 
             $resolved = $newPage ?? $page;
             if ($resolved !== null) {
@@ -1020,6 +1172,14 @@ class PagesController extends AbstractApiController
 
             $route = $this->getRouteParam($request, 'route');
             $page = $this->findPageOrFail('/' . $route, $request, self::PERMISSION_WRITE);
+            $query = $request->getQueryParams();
+            $requestedLang = $query['lang'] ?? null;
+            // Without ?lang, update the translation GET answers with for a page
+            // that has no file in the default language. Otherwise the ETag from
+            // GET never matched and the save had no file to write to.
+            if (!$requestedLang) {
+                $page = $this->withTranslationOnDisk($page, '/' . $route);
+            }
             $this->authorizePageAction($request, $page, 'update', self::PERMISSION_WRITE);
 
             // What the request leaves the caller to know about (#55). Not part
@@ -1030,13 +1190,14 @@ class PagesController extends AbstractApiController
             // ?lang=X is specified but no X translation exists, Grav's fallback
             // would silently resolve to the source language and clobber it.
             // Force callers to create the translation via POST /translate first.
-            $query = $request->getQueryParams();
-            $requestedLang = $query['lang'] ?? null;
             if ($requestedLang && $this->isMultiLangEnabled()) {
                 $pageLang = $page->language() ?: null;
                 // A default.md file (no language suffix) is treated as the default language
                 $defaultLang = $this->grav['language']->getDefault() ?: 'en';
-                if (!$pageLang && $requestedLang === $defaultLang) {
+                // A page with no file in this language has no language either,
+                // and saving it wrote nothing (admin2#199), so it only counts as
+                // the default language when there is a file behind it.
+                if (!$pageLang && $requestedLang === $defaultLang && self::hasContentFile($page)) {
                     $pageLang = $defaultLang;
                 }
                 if ($pageLang !== $requestedLang) {
@@ -1046,6 +1207,9 @@ class PagesController extends AbstractApiController
                     );
                 }
             }
+
+            // Before the ETag, so it is taken from the same page show() sent.
+            $this->loadForEditing($page);
 
             // ETag validation for conflict detection
             $currentData = $this->serializer->serialize($page);
@@ -1107,6 +1271,10 @@ class PagesController extends AbstractApiController
                 }
             }
 
+            if ($this->isDemoUser($request)) {
+                $page->header((object) $this->demoSafeHeader($request, $this->headerToArray($page->header())));
+            }
+
             // Template change requires renaming the page file (e.g. default.md → post.md)
             $templateChanged = false;
             $oldFilePath = null;
@@ -1136,6 +1304,13 @@ class PagesController extends AbstractApiController
                 // leave the original module untouched (admin2#69). buildPageFilename()
                 // strips the prefix (basename) and handles the language extension.
                 $lang = $page->language() ?: null;
+                // The language goes into the new file name, and a page's
+                // language can come from its own frontmatter, so it has to be
+                // one of the site's languages (the other callers check theirs).
+                // buildPageFilename() leaves it out without multi-language.
+                if ($lang !== null && $this->isMultiLangEnabled()) {
+                    $this->validateLanguageCode($lang);
+                }
                 // The file the page was loaded from. template() is no guide to
                 // it when a `template` header overrides the display template.
                 $oldFilePath = $page->filePath()
@@ -1171,6 +1346,7 @@ class PagesController extends AbstractApiController
             // returns 422 instead of saving silently.
             $this->validatePageChanges($page, $body);
 
+            $this->snapshotAclIndex();
             $page->save();
 
             // Remove old template file after successful save, unless the save
@@ -1180,6 +1356,7 @@ class PagesController extends AbstractApiController
             }
 
             $this->clearPagesCache();
+            $this->refreshAclIndex([$page->path()]);
 
             $this->fireAdminEvent('onAdminAfterSave', ['object' => $page, 'page' => $page]);
             // `previous_template` is only present when the template actually
@@ -1238,11 +1415,9 @@ class PagesController extends AbstractApiController
                 $this->clearPagesCache();
 
                 $this->fireAdminEvent('onAdminAfterDelete', ['object' => $page, 'page' => $page]);
-                $this->fireEvent('onApiPageDeleted', ['route' => '/' . $route, 'lang' => $lang]);
+                $deleted = $this->fireEvent('onApiPageDeleted', ['route' => '/' . $route, 'lang' => $lang, 'undo' => null]);
 
-                return ApiResponse::noContent(
-                    $this->invalidationHeaders(['pages:delete:/' . $route, 'pages:list']),
-                );
+                return $this->deletedResponse($deleted, ['pages:delete:/' . $route, 'pages:list']);
             }
 
             if (!$includeChildren && $page->children()->count() > 0) {
@@ -1256,19 +1431,90 @@ class PagesController extends AbstractApiController
             $this->fireEvent('onApiBeforePageDelete', ['page' => $page]);
 
             $pagePath = $page->path();
+            $this->snapshotAclIndex();
             Folder::delete($pagePath);
 
             $this->clearPagesCache();
+            $this->refreshAclIndex([], [$pagePath]);
 
             $this->fireAdminEvent('onAdminAfterDelete', ['object' => $page, 'page' => $page]);
-            $this->fireEvent('onApiPageDeleted', ['route' => '/' . $route]);
+            $deleted = $this->fireEvent('onApiPageDeleted', ['route' => '/' . $route, 'undo' => null]);
 
-            return ApiResponse::noContent(
-                $this->invalidationHeaders(['pages:delete:/' . $route, 'pages:list']),
-            );
+            return $this->deletedResponse($deleted, ['pages:delete:/' . $route, 'pages:list']);
         } finally {
             $this->restoreLanguage($previousLang);
         }
+    }
+
+    /**
+     * The response to a delete: 204, or 200 with `{undo}` when a plugin
+     * attached a way to undo it to `onApiPageDeleted` (see README, "Undo a
+     * page delete"). The invalidation tags go out either way.
+     *
+     * @param array<int, string> $tags
+     */
+    private function deletedResponse(Event $deleted, array $tags): ResponseInterface
+    {
+        $undo = self::normalizeUndo($deleted['undo'] ?? null);
+        if ($undo === null) {
+            return ApiResponse::noContent($this->invalidationHeaders($tags));
+        }
+
+        return $this->respondWithInvalidation(['undo' => $undo], $tags);
+    }
+
+    /**
+     * An undo action a plugin attached, checked: `endpoint` is a path on this
+     * API (relative to its base, never a URL), `method` an HTTP method, `body`
+     * an optional JSON object and `label` an optional button label. Anything
+     * else is dropped, and the delete answers 204 as it would without one.
+     *
+     * @return array{method: string, endpoint: string, body?: array<mixed>, label?: string}|null
+     */
+    public static function normalizeUndo(mixed $undo): ?array
+    {
+        if (!is_array($undo)) {
+            return null;
+        }
+
+        $method = strtoupper((string) ($undo['method'] ?? 'POST'));
+        $endpoint = $undo['endpoint'] ?? null;
+        if (!in_array($method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], true)
+            || !is_string($endpoint)
+            || !preg_match('{^/[A-Za-z0-9._~%!$&\'()*+,;=:@/-]*(\?[^#\s]*)?\z}', $endpoint)
+            || str_starts_with($endpoint, '//')
+            || in_array('..', explode('/', (string) parse_url($endpoint, PHP_URL_PATH)), true)) {
+            return null;
+        }
+
+        $normalized = ['method' => $method, 'endpoint' => $endpoint];
+        if (isset($undo['body']) && is_array($undo['body'])) {
+            $normalized['body'] = $undo['body'];
+        }
+        if (isset($undo['label']) && is_string($undo['label']) && trim($undo['label']) !== '') {
+            $normalized['label'] = trim($undo['label']);
+        }
+
+        return $normalized;
+    }
+
+    /** @var bool|null */
+    private ?bool $deleteRecoverable = null;
+
+    /**
+     * Whether a plugin keeps deleted pages so they can be restored (it says
+     * so on `onApiPageDeleteInfo`). Asked once per request. Page records
+     * carry the answer as `delete_recoverable`, so a client can word its
+     * delete confirmation.
+     */
+    private function deleteRecoverable(ServerRequestInterface $request): bool
+    {
+        if ($this->deleteRecoverable === null) {
+            $event = $this->fireEvent('onApiPageDeleteInfo', ['recoverable' => false, 'user' => $this->getUser($request)]);
+            $this->deleteRecoverable = (bool) ($event['recoverable'] ?? false);
+        }
+
+        return $this->deleteRecoverable;
     }
 
     /**
@@ -1302,6 +1548,13 @@ class PagesController extends AbstractApiController
         $newSlug = ltrim($rawSlug, '.');
         if ($newSlug === '') {
             throw new ValidationException('Invalid slug: must not be empty.');
+        }
+
+        // A module needs the modular page above it. Moving or renaming a page to
+        // a `_` name at the top level of the site would leave it drawn by nothing.
+        // A `_` page already sitting at the top level may still be renumbered.
+        if (!(self::structuralParentRoute($page) === '/' && $newParentRoute === '/' && $newSlug === self::folderName($page))) {
+            $this->assertNotRootModule($newParentRoute, $newSlug, 'parent');
         }
         // $page->order() returns the matched prefix INCLUDING the trailing
         // dot (e.g. '04.'), not a plain number. Concatenating that with the
@@ -1354,6 +1607,7 @@ class PagesController extends AbstractApiController
             throw new ValidationException("A page already exists at the destination path (folder '{$clash}').");
         }
 
+        $this->snapshotAclIndex();
         Folder::move($oldPath, $newPath);
         $this->clearPagesCache();
 
@@ -1361,6 +1615,7 @@ class PagesController extends AbstractApiController
 
         // Re-init and find the moved page
         $this->enablePages(true);
+        $this->refreshAclIndex([], [$oldPath, $newPath]);
         $newRoute = $newParentRoute === '/' ? '/' . $newSlug : $newParentRoute . '/' . $newSlug;
         $movedPage = $this->grav['pages']->find($newRoute);
 
@@ -1404,8 +1659,16 @@ class PagesController extends AbstractApiController
         $this->requireFields($body, ['route']);
 
         $destRoute = '/' . trim($body['route'], '/');
-        $destSlug = self::routeBasename($destRoute);
         $destParentRoute = self::routeParent($destRoute);
+        // An order prefix in the last segment (`02.bar-2`) belongs to the folder,
+        // never the route, the same as on create.
+        self::assertPageRoute($destRoute);
+        [$routePrefix, $destSlug] = self::splitOrderPrefix(self::routeBasename($destRoute));
+        if ($destSlug === '') {
+            throw new ValidationException("Invalid route: '{$destRoute}' has an order prefix but no page name.");
+        }
+        $this->assertNotRootModule($destParentRoute, $destSlug);
+        $destRoute = ($destParentRoute === '/' ? '' : $destParentRoute) . '/' . $destSlug;
 
         // Resolve destination parent path
         if ($destParentRoute === '/') {
@@ -1423,7 +1686,7 @@ class PagesController extends AbstractApiController
 
         $this->authorizePageAction($request, $destParent, 'create', self::PERMISSION_WRITE);
 
-        $destPath = $destParentPath . '/' . $destSlug;
+        $destPath = $destParentPath . '/' . $this->copyFolderName($page, $destSlug, $destParentPath, $body, $routePrefix);
 
         if (($clash = $this->findSlugClash($destParentPath, $destSlug)) !== null) {
             throw new ValidationException("A page already exists at route: {$destRoute} (folder '{$clash}').");
@@ -1432,12 +1695,15 @@ class PagesController extends AbstractApiController
         $this->assertDescendantsNotDenied($request, $page, 'read');
 
         $sourcePath = $page->path();
+        $this->snapshotAclIndex();
         Folder::copy($sourcePath, $destPath);
+        $this->renewCopiedPageId($destPath);
         $this->rewriteCopiedSlug($destPath, $destSlug, $page->extension());
         $this->clearPagesCache();
 
         // Re-init and find the copied page
         $this->enablePages(true);
+        $this->refreshAclIndex([], [$destPath]);
         $copiedPage = $this->grav['pages']->find($destRoute);
 
         // A copy produces a new page, so it announces itself exactly like
@@ -1478,6 +1744,9 @@ class PagesController extends AbstractApiController
 
         $route = $this->getRouteParam($request, 'route');
         $page = $this->findPageOrFail('/' . $route, $request, self::PERMISSION_READ);
+        $previousLang = $this->grav['language']->getActive() ?? false;
+        $page = $this->withTranslationOnDisk($page, '/' . $route);
+        $this->restoreLanguage($previousLang);
         $this->authorizePageAction($request, $page, 'read', self::PERMISSION_READ);
 
         // A draft translation counts as translated in both lists (#57).
@@ -1524,6 +1793,8 @@ class PagesController extends AbstractApiController
                 throw new ValidationException("A translation already exists for language '{$targetLang}'. Use PATCH to update it.");
             }
 
+            $this->loadForEditing($page);
+
             $title = $body['title'] ?? $page->title();
             $content = $body['content'] ?? $page->rawMarkdown();
             $header = $body['header'] ?? $this->headerToArray($page->header());
@@ -1545,6 +1816,7 @@ class PagesController extends AbstractApiController
             // turn on Twig-in-content (SSTI) that create()/update() would reject.
             // (GHSA-w94c-jmg4-w4c9, follow-up to GHSA-96xv-p87j-58mx)
             $this->guardTwigContent($request, null, is_array($body['header'] ?? null) ? $body['header'] : []);
+            $header = $this->demoSafeHeader($request, $header);
 
             $this->fireEvent('onApiBeforePageTranslate', [
                 'page' => $page,
@@ -1553,9 +1825,10 @@ class PagesController extends AbstractApiController
                 'content' => &$content,
             ]);
 
-            // Build the language-specific file path
+            // Build the language-specific file path. Every language file is
+            // named after the page's file type, not a `template` header.
+            $filename = $this->buildPageFilename(PageTemplate::fileType($page), $targetLang);
             $template = $page->template();
-            $filename = $this->buildPageFilename($template, $targetLang);
             $filePath = $page->path() . '/' . $filename;
 
             $translatedPage = new Page();
@@ -1632,7 +1905,7 @@ class PagesController extends AbstractApiController
             throw new ValidationException('Multi-language is not enabled for this site.');
         }
 
-        $template = $page->template();
+        $template = PageTemplate::fileType($page);
         $pageDir = $page->path();
         if (!$pageDir || !is_dir($pageDir)) {
             throw new NotFoundException("Page directory not found for route: /{$route}");
@@ -1797,6 +2070,8 @@ class PagesController extends AbstractApiController
 
             $this->authorizePageAction($request, $sourcePage, 'update', self::PERMISSION_WRITE);
 
+            $this->loadForEditing($sourcePage);
+
             $sourceContent = $sourcePage->rawMarkdown();
             $sourceHeader = $this->headerToArray($sourcePage->header());
 
@@ -1837,6 +2112,7 @@ class PagesController extends AbstractApiController
             // is not a standalone injection path, but every page-write entry point
             // should apply the same guards. (GHSA-w94c-jmg4-w4c9)
             $this->guardTwigContent($request, $targetPage, $sourceHeader);
+            $sourceHeader = $this->demoSafeHeader($request, $sourceHeader);
 
             // Overwrite the target with source data
             $targetPage->header((object) $sourceHeader);
@@ -1985,18 +2261,31 @@ class PagesController extends AbstractApiController
         // slug two children share (under different order prefixes) cannot be told
         // apart here; keep every folder so it can be refused below instead of
         // letting the last one win.
+        //
+        // The caller's own folder listing decides which slugs it may name: a
+        // child it can't see is unknown to it, whatever is on disk, so the
+        // errors below can't be used to find out which hidden folders exist
+        // (getgrav/grav-plugin-admin2#209).
+        $visibility = $this->pageVisibility($request, false);
         $childMap = [];
         $dirsBySlug = [];
+        $shown = [];
+        $hiddenHolder = [];
         foreach ($children as $child) {
             $dir = basename($child->path());
             $childMap[$child->slug()] = $dir;
             $dirsBySlug[$child->slug()][] = $dir;
+            if ($this->listedChildRow($visibility, $child) !== null) {
+                $shown[$child->slug()] = true;
+            } else {
+                $hiddenHolder[$child->slug()] = true;
+            }
         }
 
         // Validate all slugs exist, are listed once, and name exactly one folder
         $listed = [];
         foreach ($order as $slug) {
-            if (!is_string($slug) || !isset($childMap[$slug])) {
+            if (!is_string($slug) || !isset($childMap[$slug]) || !isset($shown[$slug])) {
                 throw new ValidationException("Child page with slug '" . (is_string($slug) ? $slug : gettype($slug)) . "' not found under '{$parent->route()}'.");
             }
             if (isset($listed[$slug])) {
@@ -2004,8 +2293,10 @@ class PagesController extends AbstractApiController
             }
             $listed[$slug] = true;
             if (count($dirsBySlug[$slug]) > 1) {
+                // Folder names only when every one of them is in the caller's listing.
+                $names = isset($hiddenHolder[$slug]) ? '' : ' (' . implode(', ', $dirsBySlug[$slug]) . ')';
                 throw new ValidationException(
-                    "More than one child of '{$parent->route()}' has the slug '{$slug}' (" . implode(', ', $dirsBySlug[$slug]) . "). Rename or delete one before reordering."
+                    "More than one child of '{$parent->route()}' has the slug '{$slug}'{$names}. Rename or delete one before reordering."
                 );
             }
         }
@@ -2024,7 +2315,15 @@ class PagesController extends AbstractApiController
         // Every target name is checked before the first folder moves, and a
         // failure part-way puts the folders back, so a bad request can no longer
         // strand children under `_temp_` names.
-        $plan = $this->planReorder($parentPath, $childMap, $order, $digits ?: null, $parent->route());
+        $plan = $this->planReorder(
+            $parentPath,
+            $childMap,
+            self::mergeReorder($childMap, $dirsBySlug, $order),
+            $digits ?: null,
+            $parent->route(),
+            $this->isSuperWithinScope($request),
+        );
+        $this->snapshotAclIndex();
         $this->applyRenames($plan);
 
         $this->clearPagesCache();
@@ -2033,16 +2332,20 @@ class PagesController extends AbstractApiController
 
         // Re-init and return updated children
         $this->enablePages(true);
+        $this->refreshAclIndex([], array_merge(...array_map(
+            static fn (array $rename): array => [$rename['old'], $rename['final']],
+            $plan,
+        )));
         $updatedParent = $this->grav['pages']->find('/' . $route);
         $childData = [];
         if ($updatedParent) {
+            // Only the children the caller's own folder listing shows (#209).
+            $visibility = $this->pageVisibility($request, false);
             foreach ($updatedParent->children() as $child) {
-                $childData[] = [
-                    'route' => $child->route(),
-                    'slug' => $child->slug(),
-                    'title' => $child->title(),
-                    'order' => $child->order(),
-                ];
+                $row = $this->listedChildRow($visibility, $child);
+                if ($row !== null) {
+                    $childData[] = $row;
+                }
             }
         }
 
@@ -2063,6 +2366,7 @@ class PagesController extends AbstractApiController
 
         $body = $this->getRequestBody($request);
         $this->requireFields($body, ['operation', 'routes']);
+        $this->requireDemoGrant($request, DemoPolicy::batchGrant((string) $body['operation']));
 
         $operation = $body['operation'];
         $routes = $body['routes'];
@@ -2175,6 +2479,104 @@ class PagesController extends AbstractApiController
             200,
             $this->invalidationHeaders($tags),
         );
+    }
+
+    /**
+     * Make the numbers a reorganize hands out unique among ALL the children of
+     * each destination folder (getgrav/grav-plugin-admin2#209).
+     *
+     * The admin numbers a drop against the siblings its listing returned, and
+     * a listing leaves out pages the caller may not read, so a position it
+     * picks can be the number a hidden sibling already has. Here the requested
+     * positions and the numbers of the siblings the batch doesn't touch are
+     * merged in number order (a requested position goes first on a tie, as it
+     * is where the caller put the page) and any number that isn't above the
+     * one before it is raised to the next free one. Pages whose number still
+     * fits keep it, gaps included, so a request that clashes with nothing is
+     * carried out exactly as sent. A sibling that has to make room is renamed
+     * with the rest of the batch, as a reorder of the folder always could.
+     *
+     * @param list<array<string, mixed>> $resolved
+     * @param bool $detailed name the sibling that can't be renumbered; false for a caller who may not
+     *                       see every sibling, whose folder could be a hidden one
+     * @return list<array<string, mixed>>
+     */
+    private function keepSiblingNumbersUnique(array $resolved, bool $detailed = true): array
+    {
+        $byParent = [];
+        $inBatch = [];
+        foreach ($resolved as $index => $op) {
+            $inBatch[rtrim((string) $op['oldPath'], '/')] = true;
+            if ($op['position'] !== null && $op['newParentPath'] !== null) {
+                $byParent[rtrim((string) $op['newParentPath'], '/')][] = $index;
+            }
+        }
+
+        foreach ($byParent as $parentPath => $indexes) {
+            $entries = [];
+            foreach ($indexes as $index) {
+                $entries[] = ['number' => (int) $resolved[$index]['position'], 'tie' => 0, 'op' => $index, 'name' => ''];
+            }
+            foreach (scandir($parentPath) ?: [] as $dir) {
+                if ($dir === '.' || $dir === '..' || isset($inBatch[$parentPath . '/' . $dir]) || !is_dir($parentPath . '/' . $dir)) {
+                    continue;
+                }
+                [$number] = PageOrdering::parse($dir);
+                if ($number !== null) {
+                    $entries[] = ['number' => $number, 'tie' => 1, 'op' => null, 'name' => $dir];
+                }
+            }
+
+            usort($entries, static fn (array $a, array $b): int
+                => [$a['number'], $a['tie'], $a['op'] ?? 0, $a['name']] <=> [$b['number'], $b['tie'], $b['op'] ?? 0, $b['name']]);
+
+            $last = 0;
+            foreach ($entries as $entry) {
+                $number = max($entry['number'], $last + 1);
+                $last = $number;
+                if ($number === $entry['number']) {
+                    continue;
+                }
+
+                if ($entry['op'] !== null) {
+                    $op = &$resolved[$entry['op']];
+                    $digits = PageOrdering::digitsFromFolder($op['dirName']) ?? PageOrdering::defaultDigits();
+                    $op['position'] = $number;
+                    $op['dirName'] = str_pad((string) $number, $digits, '0', STR_PAD_LEFT) . '.' . $op['slug'];
+                    $op['actuallyMoves'] = $op['newParentRoute'] !== $op['currentParentRoute']
+                        || $op['dirName'] !== basename((string) $op['oldPath']);
+                    unset($op);
+                    continue;
+                }
+
+                $path = $parentPath . '/' . $entry['name'];
+                $sibling = $this->grav['pages']->get($path);
+                if (!$sibling instanceof PageInterface) {
+                    throw new ValidationException(
+                        $detailed
+                            ? "Cannot renumber '{$entry['name']}' to make room in this folder. Send a position for it too."
+                            : 'Cannot renumber the other pages in this folder to make room. Reload the page list and try again.'
+                    );
+                }
+                [, $folder, $width] = PageOrdering::parse($entry['name']);
+                $parentRoute = self::structuralParentRoute($sibling);
+                $resolved[] = [
+                    'route' => (string) $sibling->rawRoute(),
+                    'page' => $sibling,
+                    'slug' => $folder,
+                    'dirName' => str_pad((string) $number, (int) $width, '0', STR_PAD_LEFT) . '.' . $folder,
+                    'oldPath' => $path,
+                    'currentParentRoute' => $parentRoute,
+                    'newParentRoute' => $parentRoute,
+                    'newParentPath' => $parentPath,
+                    'position' => $number,
+                    'actuallyMoves' => true,
+                    'tempPath' => null,
+                ];
+            }
+        }
+
+        return $resolved;
     }
 
     /**
@@ -2300,6 +2702,13 @@ class PagesController extends AbstractApiController
             $parentChanged = $newParentRoute !== $currentParentRoute;
             $actuallyMoves = $parentChanged || $dirName !== basename($page->path());
 
+            // A page landing at the top level of the site as a module would be
+            // drawn by nothing. One already there keeps its place and may be
+            // renumbered with its siblings.
+            if ($parentChanged) {
+                $this->assertNotRootModule($newParentRoute, $slug, 'parent');
+            }
+
             $resolved[] = [
                 'route' => $route,
                 'page' => $page,
@@ -2318,6 +2727,11 @@ class PagesController extends AbstractApiController
                 'tempPath' => null,
             ];
         }
+
+        // Positions are numbered by the client against the siblings it was
+        // shown, which leaves out pages the caller can't read (#209). Keep
+        // every folder's numbers unique against ALL its children.
+        $resolved = $this->keepSiblingNumbersUnique($resolved, $this->isSuperWithinScope($request));
 
         // Reject any op whose destination parent is itself being moved in
         // this batch. Otherwise Phase 2 would rename the parent mid-batch,
@@ -2376,6 +2790,7 @@ class PagesController extends AbstractApiController
         }
 
         $this->fireEvent('onApiBeforePagesReorganize', ['operations' => $resolved]);
+        $this->snapshotAclIndex();
 
         // --- Phase 2: Move to temp names ---
         // Only ops that rename something take part. A no-op sent through a
@@ -2432,6 +2847,10 @@ class PagesController extends AbstractApiController
 
         $this->clearPagesCache();
         $this->enablePages(true);
+        $this->refreshAclIndex([], array_merge(...array_map(
+            static fn (array $op): array => [(string) $op['oldPath'], (string) ($op['finalPath'] ?? $op['oldPath'])],
+            $resolved,
+        )));
 
         $this->fireEvent('onApiPagesReorganized', ['operations' => $resolved]);
 
@@ -2456,6 +2875,8 @@ class PagesController extends AbstractApiController
         }
 
         // --- Phase 4: Build response with all affected pages ---
+        // Only the children the caller's own folder listings show (#209).
+        $visibility = $this->pageVisibility($request, false);
         $affectedData = [];
         foreach (array_keys($affectedParentRoutes) as $parentRoute) {
             // '/' means the pages-root (genuine top-level pages), NOT the home
@@ -2471,13 +2892,10 @@ class PagesController extends AbstractApiController
             }
 
             foreach ($parent->children() as $child) {
-                $affectedData[] = [
-                    'route' => $child->route(),
-                    'slug' => $child->slug(),
-                    'title' => $child->title(),
-                    'order' => $child->order(),
-                    'parent' => $parentRoute,
-                ];
+                $row = $this->listedChildRow($visibility, $child);
+                if ($row !== null) {
+                    $affectedData[] = $row + ['parent' => $parentRoute];
+                }
             }
         }
 
@@ -2561,27 +2979,141 @@ class PagesController extends AbstractApiController
      * page, so a client can hide the edit/delete affordances a page's own
      * frontmatter denies (getgrav/grav-plugin-admin2#150).
      *
-     * Only the paginated slice is annotated, and rows are never dropped — a
-     * page whose rules deny reading still appears in the listing without
-     * actions, exactly as core's Flex page index behaves.
+     * Every row also carries `ancestor_only`: true for a folder-listing row
+     * the caller can't open (or, under `editable=true`, can't edit) that is
+     * listed only because a page below it can be (getgrav/grav-plugin-admin2#209),
+     * false for every other row. An `ancestor_only` row the caller can't read
+     * is cut down to ANCESTOR_ONLY_FIELDS plus `permissions`; one they can read
+     * (a page they can't edit, under `editable=true`) keeps every field.
+     *
+     * Only the paginated slice is annotated. Which pages make it into the
+     * listing at all is decided earlier, by PageListVisibility.
      *
      * @param list<PageInterface> $pages Pages in the same order they were serialized.
      * @param list<array<string, mixed>> $data
+     * @param array<string, true> $ancestorOnly keys (PageAclIndex::keyOf()) of the rows kept only as a way down
      * @return list<array<string, mixed>>
      */
-    private function attachPageCapabilities(ServerRequestInterface $request, array $pages, array $data): array
-    {
+    private function attachPageCapabilities(
+        ServerRequestInterface $request,
+        array $pages,
+        array $data,
+        ?PageListVisibility $visibility = null,
+        array $ancestorOnly = [],
+    ): array {
         $pages = array_values($pages);
+        $recoverable = $this->deleteRecoverable($request);
 
         foreach ($data as $index => $item) {
             $page = $pages[$index] ?? null;
             if ($page instanceof PageInterface) {
-                $item['permissions'] = $this->pageCapabilities($request, $page);
+                $permissions = $visibility !== null
+                    ? $visibility->capabilities($page)
+                    : $this->pageCapabilities($request, $page, false);
+
+                $wayDown = isset($ancestorOnly[PageAclIndex::keyOf($page)]);
+                if ($wayDown && !($permissions['read'] ?? false)) {
+                    // A page the caller can't read: only what the tree needs.
+                    $item = array_intersect_key($item, array_flip(self::ANCESTOR_ONLY_FIELDS));
+                    $item['permissions'] = $permissions;
+                    $item['ancestor_only'] = true;
+                } else {
+                    // Under `editable=true` a page the caller can read but not
+                    // edit is a way down as well, and opens like any other.
+                    $item['permissions'] = $permissions;
+                    $item['delete_recoverable'] = $recoverable;
+                    $item['ancestor_only'] = $wayDown;
+                }
                 $data[$index] = $item;
             }
         }
 
         return $data;
+    }
+
+    /**
+     * A reorder/reorganize response row for a child, or null when the caller's
+     * folder listing would leave it out. A row kept only as a way down is
+     * flagged `ancestor_only`, as in the listing.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function listedChildRow(PageListVisibility $visibility, PageInterface $child): ?array
+    {
+        $ancestorOnly = !$visibility->matches($child);
+        if ($ancestorOnly && !$visibility->leadsToMatch($child)) {
+            return null;
+        }
+
+        return [
+            'route' => $child->route(),
+            'slug' => $child->slug(),
+            'title' => $child->title(),
+            'order' => $child->order(),
+            'ancestor_only' => $ancestorOnly,
+        ];
+    }
+
+    /**
+     * Which pages this caller's listing may return (getgrav/grav-plugin-admin2#209).
+     *
+     * Takes the `editable` filter out of $filters, as it is applied here rather
+     * than by matchesFilters(). `editable=true` (or 1/yes/on) keeps pages the
+     * caller may update, `editable=create` the ones they may add pages under
+     * (getgrav/grav-plugin-admin2#226). Anything else does nothing.
+     *
+     * @param array<string, mixed> $filters
+     */
+    private function listVisibility(ServerRequestInterface $request, array &$filters): PageListVisibility
+    {
+        $editable = $filters['editable'] ?? null;
+        unset($filters['editable']);
+
+        if ($editable === 'create') {
+            return $this->pageVisibility($request, true, 'create');
+        }
+
+        return $this->pageVisibility($request, $editable !== null && filter_var($editable, FILTER_VALIDATE_BOOLEAN));
+    }
+
+    private function pageVisibility(ServerRequestInterface $request, bool $editableOnly, string $editAction = 'update'): PageListVisibility
+    {
+        $policy = $this->pageCapabilityPolicy($request);
+
+        // Super admins (and accounts page rules can't affect) get the same
+        // capabilities on every page, so there is no index to load.
+        $index = $policy['fixed'] === null
+            ? PageAclIndex::load($this->grav, $this->getFlexDirectory('pages'), $this->getPageAcl())
+            : null;
+
+        return new PageListVisibility(
+            $index,
+            $this->getPageAcl(),
+            $this->getUser($request),
+            $policy['fixed'],
+            $policy['base'],
+            $policy['deny'],
+            $editableOnly,
+            fn (PageInterface $page): array => $this->pageCapabilities($request, $page, false),
+            $editAction,
+        );
+    }
+
+    /**
+     * Drop what the caller may not see from a listing: a folder listing
+     * (`children_of`, or `root=true`) keeps the way down to pages below that
+     * the caller may see, a flat listing doesn't.
+     *
+     * @param list<PageInterface> $items
+     * @param array<string, mixed> $filters
+     * @return array{0: list<PageInterface>, 1: array<string, true>}
+     */
+    private function applyVisibility(PageListVisibility $visibility, array $items, array $filters): array
+    {
+        $folder = isset($filters['children_of'])
+            || (isset($filters['root']) && filter_var($filters['root'], FILTER_VALIDATE_BOOLEAN));
+
+        return $folder ? $visibility->filterFolder($items) : [$visibility->filterFlat($items), []];
     }
 
     /**
@@ -2691,7 +3223,7 @@ class PagesController extends AbstractApiController
         foreach ($filters as $filter => $value) {
             $matches = match ($filter) {
                 'published' => $page->published() === filter_var($value, FILTER_VALIDATE_BOOLEAN),
-                'template' => $page->template() === $value,
+                'template' => PageTemplate::of($page) === $value,
                 'routable' => $page->routable() === filter_var($value, FILTER_VALIDATE_BOOLEAN),
                 'visible' => $page->visible() === filter_var($value, FILTER_VALIDATE_BOOLEAN),
                 'parent' => self::routeStartsWith($page, '/' . trim($value, '/')),
@@ -2771,15 +3303,16 @@ class PagesController extends AbstractApiController
             || $parentRoute === $parent->route();
     }
 
-    private function indexViaDefaultSort(ServerRequestInterface $request, string $parentRoute, array $filters, array $pagination, ?string $search = null): ResponseInterface
+    private function indexViaDefaultSort(ServerRequestInterface $request, string $parentRoute, array $filters, array $pagination, ?string $search, PageListVisibility $visibility): ResponseInterface
     {
-        $items = $this->defaultOrderedChildren($filters, $search);
+        $items = $this->defaultOrderedChildren($filters, $search, self::requestedLanguage($request));
+        [$items, $ancestorOnly] = $visibility->filterFolder($items);
 
         $total = count($items);
         $locatedAt = $this->applyLocate($items, $pagination, $request->getQueryParams()['locate'] ?? null);
         $slice = array_slice($items, $pagination['offset'], $pagination['limit']);
 
-        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)));
+        $data = $this->attachPageCapabilities($request, $slice, $this->serializer->serializeCollection($slice, $this->listOptions($request)), $visibility, $ancestorOnly);
 
         return ApiResponse::paginated(
             data: $data,
@@ -2797,10 +3330,11 @@ class PagesController extends AbstractApiController
      * filters and the search, in the folder's own order: the parent's
      * collection ordering when it sets one, otherwise numbered folders first
      * (ascending) and then unnumbered ones by slug. This is `sort=default`.
+     * With `$lang`, Flex pages come back in that language (see flexPages()).
      *
      * @return list<PageInterface>
      */
-    private function defaultOrderedChildren(array $filters, ?string $search = null): array
+    private function defaultOrderedChildren(array $filters, ?string $search = null, ?string $lang = null): array
     {
         // Collect direct children and find parent using Flex or Pages service
         $directory = $this->getFlexDirectory('pages');
@@ -2814,7 +3348,7 @@ class PagesController extends AbstractApiController
             $searchKeys = null;
             if ($search !== null) {
                 $searchKeys = [];
-                foreach ($directory->getCollection()->search($search) as $match) {
+                foreach ($this->flexPages($directory, $lang)->search($search) as $match) {
                     if ($match instanceof PageInterface) {
                         $searchKeys[(string) $match->getKey()] = true;
                     }
@@ -2824,11 +3358,16 @@ class PagesController extends AbstractApiController
             // Read the folder's own children rather than walking every page to
             // find them (and the folder). When the folder can't be resolved
             // that way, fall back to the walk.
-            $collection = $directory->getCollection();
+            $collection = $this->flexPages($directory, $lang);
             $folder = $this->flexFolderChildren($directory, $collection, $childRoute);
+            $pageFilters = $filters;
             if ($folder !== null) {
                 $parent = $folder['parent'];
                 $source = $collection->select($folder['keys']);
+                // Every page in $source is one of the folder's own children, so
+                // children_of already holds. Testing it again asks each child
+                // for its parent, which reloads the folder object once per child.
+                unset($pageFilters['children_of']);
             } else {
                 $source = $collection;
             }
@@ -2848,7 +3387,7 @@ class PagesController extends AbstractApiController
                 // the default-sort path used by the tree and columns views —
                 // the same class of bug as getgrav/grav-plugin-admin2#121.
                 if (
-                    $this->matchesFilters($page, $filters)
+                    $this->matchesFilters($page, $pageFilters)
                     && ($searchKeys === null || isset($searchKeys[(string) $page->getKey()]))
                 ) {
                     $items[] = $page;
@@ -2901,6 +3440,8 @@ class PagesController extends AbstractApiController
                 'title' => 'title',
                 'date' => 'date',
                 'modified', 'timestamp' => 'modified',
+                'publish_date' => 'publish_date',
+                'unpublish_date' => 'unpublish_date',
                 'slug', 'basename' => 'slug',
                 default => 'order',
             };
@@ -2928,6 +3469,40 @@ class PagesController extends AbstractApiController
         }
 
         return $items;
+    }
+
+    /**
+     * Every Flex page, in `$lang` when one is given.
+     *
+     * The Flex index points each page at its default-language file, whatever
+     * language is active, so a listing read straight from it answered
+     * `?lang=fr` with English titles and slugs while GET /pages/{route}?lang=fr
+     * was right. withTranslated() points each entry at the file for `$lang`,
+     * or else the first one its fallback chain has (content_fallback, then the
+     * default language), so a page with no file in `$lang` is still listed, in
+     * the language it falls back to, and admin2 shows it as untranslated. The
+     * keys are the same, so select() and the folder lookups work unchanged.
+     *
+     * @return \Grav\Framework\Flex\Interfaces\FlexCollectionInterface|\Grav\Framework\Flex\Interfaces\FlexIndexInterface
+     */
+    private function flexPages(FlexDirectory $directory, ?string $lang)
+    {
+        $collection = $directory->getCollection();
+        if ($lang === null || !$this->isMultiLangEnabled() || !method_exists($collection, 'withTranslated')) {
+            return $collection;
+        }
+
+        return $collection->withTranslated($lang, true);
+    }
+
+    /**
+     * The `lang` query parameter, already checked by applyLanguage(), or null.
+     */
+    private static function requestedLanguage(ServerRequestInterface $request): ?string
+    {
+        $lang = $request->getQueryParams()['lang'] ?? null;
+
+        return is_string($lang) && $lang !== '' ? $lang : null;
     }
 
     /**
@@ -2981,11 +3556,14 @@ class PagesController extends AbstractApiController
             $storageKeys[] = $master !== '' ? $master . '/' . $child : (string) $child;
         }
 
+        // Map the storage keys to page keys from the index entries. Iterating
+        // the index would load (and unserialize) every child object just to
+        // read its key; the caller loads the ones it needs anyway.
         $wanted = [];
         if ($storageKeys !== []) {
-            foreach ($directory->getIndex($storageKeys, 'storage_key') as $child) {
-                if ($child instanceof PageInterface) {
-                    $wanted[(string) $child->getKey()] = true;
+            foreach ($directory->getIndex($storageKeys, 'storage_key')->getIndexMap('key') as $key) {
+                if ($key !== null && $key !== '') {
+                    $wanted[(string) $key] = true;
                 }
             }
         }
@@ -3070,6 +3648,51 @@ class PagesController extends AbstractApiController
     }
 
     /**
+     * The page as one of its translations, when it has no file in the active
+     * language.
+     *
+     * Grav falls back to the default language for a page that is missing in
+     * another one, but nothing falls back for the default language itself. A
+     * page whose only file is `mission.en.md` on a site that keeps the default
+     * language in `mission.md` comes back as an empty folder page: no language,
+     * no content and no translations, as every translation lookup starts from
+     * the file name. The admin read that as the default-language file, offered
+     * to create the translation that exists, and deleted with the wrong
+     * language (admin2#199). Answering with a translation that exists, the way
+     * a missing non-default language already does, lets the editor show its
+     * "not translated yet" notice and act on the file it shows.
+     *
+     * The active language is left on the translation, so the caller restores
+     * it as usual.
+     */
+    private function withTranslationOnDisk(PageInterface $page, string $route): PageInterface
+    {
+        if (!$this->isMultiLangEnabled() || self::hasContentFile($page)) {
+            return $page;
+        }
+
+        $path = $page->path();
+        $files = $path && is_dir($path) ? (scandir($path) ?: []) : [];
+        /** @var Language $language */
+        $language = $this->grav['language'];
+
+        foreach ($language->getLanguages() as $code) {
+            $suffix = '.' . $code . '.md';
+            foreach ($files as $file) {
+                if (strlen($file) > strlen($suffix) && str_ends_with($file, $suffix)) {
+                    $this->switchLanguage($code);
+                    // By folder, as the translation may carry its own slug.
+                    $translation = $this->grav['pages']->get($path) ?? $this->resolvePageByRoute($route);
+
+                    return $translation instanceof PageInterface ? $translation : $page;
+                }
+            }
+        }
+
+        return $page;
+    }
+
+    /**
      * Serializer options for page-list rows.
      *
      * `fields=summary` leaves out `header` (the page's full frontmatter), which
@@ -3137,6 +3760,8 @@ class PagesController extends AbstractApiController
             $result = match ($field) {
                 'date' => ($a->date() ?? 0) <=> ($b->date() ?? 0),
                 'modified' => ($a->modified() ?? 0) <=> ($b->modified() ?? 0),
+                'publish_date' => ($a->publishDate() ?? 0) <=> ($b->publishDate() ?? 0),
+                'unpublish_date' => ($a->unpublishDate() ?? 0) <=> ($b->unpublishDate() ?? 0),
                 'title' => strcasecmp($a->title() ?? '', $b->title() ?? ''),
                 'slug' => strcmp($a->slug() ?? '', $b->slug() ?? ''),
                 'order' => ($a->order() ?? PHP_INT_MAX) <=> ($b->order() ?? PHP_INT_MAX),
@@ -3203,6 +3828,9 @@ class PagesController extends AbstractApiController
      * Folder::copy()'s recursive mkdir resolves `..`). Shared by move() and
      * batchCopy(). (GHSA-qjq4-jp55-4mx2, GHSA-g6j3-8jv9-ch5f)
      *
+     * `|` ends the folder path in a Flex page storage key, so a folder named
+     * with one drops out of the page index and every check that walks it.
+     *
      * @param mixed $value
      * @param string $field
      * @return string
@@ -3211,7 +3839,7 @@ class PagesController extends AbstractApiController
     {
         if (!is_string($value)
             || $value === ''
-            || preg_match('#[/\\\\]#', $value)
+            || preg_match('#[/\\\\|]#', $value)
             || str_contains($value, '..')
             || str_contains($value, "\0")) {
             throw new ValidationException("Invalid {$field}: must be a single path segment.");
@@ -3234,7 +3862,9 @@ class PagesController extends AbstractApiController
         // separator or traversal before it reaches Folder::copy() (whose
         // recursive mkdir resolves `..`). (GHSA-g6j3-8jv9-ch5f)
         $this->assertSinglePathSegment($suffix, 'suffix');
-        $destSlug = $page->slug() . $suffix;
+        // The page's slug can come from its own frontmatter, and it becomes the
+        // folder name too.
+        $destSlug = $this->assertSinglePathSegment($page->slug() . $suffix, 'slug');
 
         if ($destParent === '/') {
             $parent = method_exists($this->grav['pages'], 'root') ? $this->grav['pages']->root() : null;
@@ -3253,19 +3883,65 @@ class PagesController extends AbstractApiController
             $this->assertPageNotDenied($request, $parent, 'create');
         }
 
-        $destPath = $destParentPath . '/' . $destSlug;
+        $destPath = $destParentPath . '/' . $this->copyFolderName($page, $destSlug, $destParentPath, $options);
         if ($this->findSlugClash($destParentPath, $destSlug) !== null) {
             throw new ValidationException("A page already exists at the copy destination for: {$page->route()}");
         }
 
         Folder::copy($page->path(), $destPath);
+        $this->renewCopiedPageId($destPath);
         $this->rewriteCopiedSlug($destPath, $destSlug, $page->extension());
 
         return ($destParent === '/' ? '' : rtrim($destParent, '/')) . '/' . $destSlug;
     }
 
     /**
-     * Point a freshly copied page's `slug:` at its own folder.
+     * A copied page never keeps the original's id: with page ids on (Grav
+     * 2.2.15+) the copy gets a new one, otherwise any copied `.page-id` goes.
+     */
+    private function renewCopiedPageId(string $destPath): void
+    {
+        if (class_exists(\Grav\Common\Page\PageIdentity::class)) {
+            \Grav\Common\Page\PageIdentity::onCopied($destPath);
+        }
+    }
+
+    /**
+     * Folder name for a copy answering to $slug under $parentPath.
+     *
+     * A copy of a numbered page is numbered after the last numbered sibling,
+     * as admin-classic's taskCopy() did. Without it, duplicating `01.bar` gave
+     * `bar-2`, which drops out of the menu (getgrav/grav#4367). A copy of an
+     * unnumbered page stays unnumbered. An `order` in the request wins (a
+     * number, `"auto"` as on create, or null for none), then a prefix typed
+     * into the route.
+     *
+     * @param PageInterface        $page    The source page.
+     * @param array<string, mixed> $options Request body or batch options.
+     */
+    private function copyFolderName(object $page, string $slug, string $parentPath, array $options, string $routePrefix = ''): string
+    {
+        if (array_key_exists('order', $options)) {
+            $order = $options['order'];
+            if (is_string($order) && strtolower($order) === 'auto') {
+                $order = $this->nextOrderInParent($parentPath);
+            }
+        } elseif ($routePrefix !== '') {
+            return $routePrefix . $slug;
+        } else {
+            $order = PageOrdering::parse(basename((string) $page->path()))[0] !== null
+                ? ($this->nextOrderInParent($parentPath) ?? 1)
+                : null;
+        }
+
+        return $order !== null
+            ? PageOrdering::key($order, $slug, $this->siblingDigits($parentPath))
+            : $slug;
+    }
+
+    /**
+     * Point a freshly copied page's `slug:` at its own folder and drop the
+     * `routes` addresses it copied from the source.
      *
      * Folder::copy() reproduces the source byte for byte, so an explicit `slug:`
      * in the frontmatter travels with it and the copy claims the source's route:
@@ -3286,15 +3962,22 @@ class PagesController extends AbstractApiController
      *
      * Only a page that already declared a slug gets one written back, so we never
      * add frontmatter the source did not have. Every language variant in the folder
-     * is rewritten, because each carries its own frontmatter. Child folders are
-     * left alone: their slugs are relative to this page, so they become unique
-     * again as soon as the parent's does.
+     * is rewritten, because each carries its own frontmatter.
+     *
+     * The `routes` addresses go too, from the copy and from every page under it
+     * (#27). Each one is absolute: `routes.default` replaces route() outright, and
+     * Pages::buildRoutes() puts `canonical` and every alias into the same route
+     * map, where the page indexed last takes the address. The source keeps them,
+     * so a copy that kept them would still claim the source's addresses. Child
+     * slugs stay: they are relative to the copy, so they become unique again as
+     * soon as its slug does.
      *
      * @param string $destPath  Filesystem path of the copied page folder.
      * @param string $destSlug  Slug the copy should answer to.
      * @param string $extension Page file extension, including the leading dot.
+     * @param bool   $isCopy    False for the pages below the copy, which keep their slugs.
      */
-    private function rewriteCopiedSlug(string $destPath, string $destSlug, string $extension): void
+    private function rewriteCopiedSlug(string $destPath, string $destSlug, string $extension, bool $isCopy = true): void
     {
         // A translated page's extension carries its language (`.en.md`), but
         // every language file of the copy holds the source slug, so match on
@@ -3304,6 +3987,12 @@ class PagesController extends AbstractApiController
         // scandir rather than glob: a page folder name may legitimately contain
         // `[` or `*`, which glob would read as a pattern.
         foreach (scandir($destPath) ?: [] as $filename) {
+            $child = $destPath . '/' . $filename;
+            if ($filename !== '.' && $filename !== '..' && is_dir($child) && !is_link($child)) {
+                $this->rewriteCopiedSlug($child, $destSlug, $extension, false);
+                continue;
+            }
+
             if (!str_ends_with($filename, $extension)) {
                 continue;
             }
@@ -3312,11 +4001,32 @@ class PagesController extends AbstractApiController
 
             try {
                 $header = $file->header();
-                if (!is_array($header) || !array_key_exists('slug', $header)) {
+                if (!is_array($header)) {
                     continue;
                 }
 
-                $header['slug'] = $destSlug;
+                $changed = false;
+                if ($isCopy && array_key_exists('slug', $header)) {
+                    $header['slug'] = $destSlug;
+                    $changed = true;
+                }
+
+                if (is_array($header['routes'] ?? null)) {
+                    foreach (['default', 'canonical', 'aliases'] as $key) {
+                        if (array_key_exists($key, $header['routes'])) {
+                            unset($header['routes'][$key]);
+                            $changed = true;
+                        }
+                    }
+                    if ($header['routes'] === []) {
+                        unset($header['routes']);
+                    }
+                }
+
+                if (!$changed) {
+                    continue;
+                }
+
                 $file->header($header);
                 $file->save();
             } finally {
@@ -3364,14 +4074,69 @@ class PagesController extends AbstractApiController
     }
 
     /**
+     * The full order of a folder's children for a reorder that may list only
+     * some of them (getgrav/grav-plugin-admin2#209: a caller's listing leaves
+     * out the pages it may not read, so the order it sends does too).
+     *
+     * The children keep the order they have now (numbered folders by number,
+     * then unnumbered ones by name). The listed ones are put in the requested
+     * order in the places listed children held, and every other child stays
+     * where it was, so the result numbers ALL children and no number is
+     * handed out twice. An unlisted child without a number keeps having none,
+     * and one that shares its slug with another child can't be addressed by
+     * slug, so it is left as it is. When every child is listed this is the
+     * requested order unchanged.
+     *
+     * @param array<string, string> $childMap slug => folder name
+     * @param array<string, list<string>> $dirsBySlug slug => every folder with that slug
+     * @param list<string> $order requested slugs
+     * @return list<string> slugs to number 1..n, in order
+     */
+    private static function mergeReorder(array $childMap, array $dirsBySlug, array $order): array
+    {
+        $current = [];
+        foreach ($childMap as $slug => $dir) {
+            if (count($dirsBySlug[$slug] ?? []) !== 1) {
+                continue;
+            }
+            [$number] = PageOrdering::parse($dir);
+            $current[] = ['slug' => (string) $slug, 'number' => $number, 'dir' => $dir];
+        }
+        usort($current, static fn (array $a, array $b): int
+            => [$a['number'] === null, $a['number'] ?? 0, strtolower($a['dir'])] <=> [$b['number'] === null, $b['number'] ?? 0, strtolower($b['dir'])]);
+
+        $listed = array_flip($order);
+        $requested = array_values($order);
+        $next = 0;
+        $merged = [];
+        foreach ($current as $child) {
+            if (isset($listed[$child['slug']])) {
+                $merged[] = $requested[$next++];
+            } elseif ($child['number'] !== null) {
+                $merged[] = $child['slug'];
+            }
+        }
+
+        // Listed slugs a shared-slug folder kept out of $current (refused
+        // earlier, but keep the request whole regardless).
+        for (; $next < count($requested); $next++) {
+            $merged[] = $requested[$next];
+        }
+
+        return $merged;
+    }
+
+    /**
      * Work out the renames a reorder needs, refusing the request when a target
      * name is taken by a folder that is not part of it.
      *
      * @param array<string, string> $childMap slug => current folder name
      * @param list<string>          $order    slugs in their new order
+     * @param bool                  $detailed name the folder in the way; false for a caller who may not see every
+     *                                        sibling, whose folder could be one of the hidden ones
      * @return list<array{old: string, temp: string, final: string}>
      */
-    private function planReorder(string $parentPath, array $childMap, array $order, ?int $digits, string $parentRoute): array
+    private function planReorder(string $parentPath, array $childMap, array $order, ?int $digits, string $parentRoute, bool $detailed = true): array
     {
         $existing = array_flip(array_filter(
             scandir($parentPath) ?: [],
@@ -3408,7 +4173,9 @@ class PagesController extends AbstractApiController
                 $name = basename($rename[$kind]);
                 if (isset($existing[$name]) && !isset($vacated[$name])) {
                     throw new ValidationException(
-                        "Cannot reorder '{$parentRoute}': the folder '{$name}' already exists and is not part of this reorder."
+                        $detailed
+                            ? "Cannot reorder '{$parentRoute}': the folder '{$name}' already exists and is not part of this reorder."
+                            : "Cannot reorder '{$parentRoute}': a folder in the way already exists and is not part of this reorder."
                     );
                 }
             }
@@ -3457,10 +4224,63 @@ class PagesController extends AbstractApiController
     }
 
     /**
+     * Take the page-rules index as it is before this request writes pages, so
+     * refreshAclIndex() can bring it up to date afterwards instead of the next
+     * listing reading every page's frontmatter again (#209).
+     */
+    private function snapshotAclIndex(): void
+    {
+        $this->aclSnapshot = PageAclIndex::snapshot($this->grav, $this->getFlexDirectory('pages'));
+    }
+
+    /**
+     * Update the page-rules index for the pages this request wrote, once the
+     * pages cache has been cleared (see PageAclIndex::refresh()). Never needed
+     * for correctness: whatever it can't do, the next listing builds instead.
+     *
+     * Pages are named by their folder (absolute path), which is all a page the
+     * API loaded through the Pages service has in common with the Flex object
+     * the index is built from.
+     *
+     * @param list<string|null> $saved folders of pages whose own file this request saved
+     * @param list<string|null> $changed folders this request created, deleted, moved, copied or renamed,
+     *                                   old and new places alike, with everything below them
+     */
+    private function refreshAclIndex(array $saved = [], array $changed = []): void
+    {
+        $snapshot = $this->aclSnapshot;
+        $this->aclSnapshot = null;
+        if ($snapshot === null) {
+            return;
+        }
+
+        $root = rtrim((string) $this->grav['locator']->findResource('page://', true), '/');
+        $keys = static function (array $folders) use ($root): array {
+            $keys = [];
+            foreach ($folders as $folder) {
+                $folder = rtrim((string) $folder, '/');
+                if ($root !== '' && str_starts_with($folder, $root . '/')) {
+                    $keys[] = substr($folder, strlen($root));
+                }
+            }
+
+            return $keys;
+        };
+
+        PageAclIndex::refresh($this->grav, $this->getFlexDirectory('pages'), $snapshot, $this->aclGeneration, $keys($saved), $keys($changed));
+    }
+
+    /**
      * Clear the pages cache after a mutation.
      */
     private function clearPagesCache(): void
     {
+        // The page-rules index behind filtered listings (#209) follows the
+        // same writes, including two within the same second. A write that
+        // calls refreshAclIndex() afterwards hands the index over to the new
+        // state instead of leaving it to be rebuilt.
+        $this->aclGeneration = PageAclIndex::invalidate($this->grav);
+
         // Grav 2.2+ can rebuild just the pages index on the next request.
         // A standard clear also drops compiled config, languages and Twig,
         // so every save (autosave included) left the next request fully cold.
@@ -3731,10 +4551,10 @@ class PagesController extends AbstractApiController
             return;
         }
 
-        // Find and delete the specific language file. The filename is the template
-        // basename only: a module's template() is `modular/<name>`, but its file is
-        // `<name>.<lang>.md` (same as buildPageFilename()).
-        $template = basename($page->template());
+        // Find and delete the specific language file. It is named after the
+        // page's file type: a module's template() is `modular/<name>` and a
+        // `template` header names no file, but the file is `<name>.<lang>.md`.
+        $template = PageTemplate::fileType($page);
         $pagePath = $page->path();
 
         /** @var Language $language */
@@ -3898,6 +4718,54 @@ class PagesController extends AbstractApiController
             }
             $this->assertDescendantsNotDenied($request, $child, ...$actions);
         }
+    }
+
+    /**
+     * The header a page saved by a demo account is written with.
+     *
+     * A public demo that lets visitors edit pages lets them put anything on
+     * those pages, so a demo account never saves a page that would run Twig,
+     * whether its own header asks for it or the site runs Twig in every page
+     * or in frontmatter. With `plugins.api.demo.escape_html` on (the default)
+     * the page renders its raw HTML as text, which needs Markdown processing,
+     * so a page that turns Markdown off is refused too. Markdown, code blocks
+     * and images work as before. Only pages a demo account saves are
+     * affected, and the next reset puts the owner's own header back.
+     *
+     * @param array<mixed> $header
+     * @return array<mixed>
+     */
+    private function demoSafeHeader(ServerRequestInterface $request, array $header): array
+    {
+        if (!$this->isDemoUser($request)) {
+            return $header;
+        }
+
+        $process = is_array($header['process'] ?? null) ? $header['process'] : [];
+        $gate = (bool) $this->config->get('security.twig_content.process_enabled', false);
+        $defaults = (array) $this->config->get('system.pages.process', []);
+        $defaults = method_exists(Security::class, 'applyTwigContentDefault')
+            ? Security::applyTwigContentDefault($defaults)
+            : $defaults + ['twig' => $gate];
+        $twig = (bool) ($process['twig'] ?? $defaults['twig'] ?? $gate);
+
+        // Without the gate Grav renders no editor-authored Twig, so only a page
+        // asking for it outright is refused there.
+        if ((bool) ($process['twig'] ?? false) || ($gate && $twig)) {
+            throw new DemoModeException('Pages that run Twig cannot be saved in this demo.');
+        }
+        if ($gate && $this->config->get('system.pages.frontmatter.process_twig') === true) {
+            throw new DemoModeException('This site runs Twig in page frontmatter, so pages cannot be saved in this demo.');
+        }
+
+        if ((bool) $this->config->get('plugins.api.demo.escape_html', true)) {
+            if (!(bool) ($process['markdown'] ?? $this->config->get('system.pages.process.markdown', true))) {
+                throw new DemoModeException('Pages that skip Markdown cannot be saved in this demo.');
+            }
+            $header['markdown'] = ['escape_markup' => true];
+        }
+
+        return $header;
     }
 
     /**

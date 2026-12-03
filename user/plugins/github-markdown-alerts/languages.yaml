@@ -22,4 +22,51 @@ en:
     WARNING_TITLE_COLOR: Warning Title Color
     CAUTION_BORDER_COLOR: Caution Border Color
     CAUTION_TITLE_COLOR: Caution Title Color
-
+es:
+  PLUGIN_GITHUB_MARKDOWN_ALERTS:
+    INCLUDE_CSS: Incluir CSS
+    INCLUDE_CSS_HELP: Incluir el CSS integrado para las alertas
+    ENABLE_OCTICONS: Habilitar Octicons
+    ENABLE_OCTICONS_HELP: Habilitar los SVG de Octicons para las alertas
+    WRAPPER_CLASS: Clase del contenedor
+    TITLE_CLASS: Clase del título
+    BODY_CLASS: Clase del cuerpo
+    NOTE: Nota
+    TIP: Consejo
+    IMPORTANT: Importante
+    WARNING: Advertencia
+    CAUTION: Precaución
+    NOTE_BORDER_COLOR: Color del borde de Nota
+    NOTE_TITLE_COLOR: Color del título de Nota
+    TIP_BORDER_COLOR: Color del borde de Consejo
+    TIP_TITLE_COLOR: Color del título de Consejo
+    IMPORTANT_BORDER_COLOR: Color del borde de Importante
+    IMPORTANT_TITLE_COLOR: Color del título de Importante
+    WARNING_BORDER_COLOR: Color del borde de Advertencia
+    WARNING_TITLE_COLOR: Color del título de Advertencia
+    CAUTION_BORDER_COLOR: Color del borde de Precaución
+    CAUTION_TITLE_COLOR: Color del título de Precaución
+de:
+  PLUGIN_GITHUB_MARKDOWN_ALERTS:
+    INCLUDE_CSS: CSS einbinden
+    INCLUDE_CSS_HELP: Das mitgelieferte CSS im GitHub-Stil für die Hinweisboxen nutzen
+    ENABLE_OCTICONS: Octicons aktivieren
+    ENABLE_OCTICONS_HELP: SVG-Octicons für die Hinweisboxen aktivieren
+    WRAPPER_CLASS: Wrapper-Klasse
+    TITLE_CLASS: Titel-Klasse
+    BODY_CLASS: Body-Klasse
+    NOTE: Hinweis
+    TIP: Tipp
+    IMPORTANT: Wichtig
+    WARNING: Achtung
+    CAUTION: Vorsicht
+    NOTE_BORDER_COLOR: Rahmenfarbe Hinweis
+    NOTE_TITLE_COLOR: Titelfarbe Hinweis
+    TIP_BORDER_COLOR: Rahmenfarbe Tipp
+    TIP_TITLE_COLOR: Titelfarbe Tipp
+    IMPORTANT_BORDER_COLOR: Rahmenfarbe Wichtig
+    IMPORTANT_TITLE_COLOR: Titelfarbe Wichtig
+    WARNING_BORDER_COLOR: Rahmenfarbe Achtung
+    WARNING_TITLE_COLOR: Titelfarbe Achtung
+    CAUTION_BORDER_COLOR: Rahmenfarbe Vorsicht
+    CAUTION_TITLE_COLOR: Titelfarbe Vorsicht

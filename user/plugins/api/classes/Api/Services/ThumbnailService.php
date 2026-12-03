@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Grav\Plugin\Api\Services;
 
+use Grav\Common\Page\Medium\ImageFile;
+
 class ThumbnailService
 {
     /**
@@ -14,6 +16,14 @@ class ThumbnailService
 
     /** Where deferred thumbnails wait for their first request, under the cache dir. */
     private const PENDING_DIR = 'pending';
+
+    /**
+     * Part of every thumbnail's hash. Bump it when the generated pixels change:
+     * the thumbnail route tells browsers to keep a file for a year, and a
+     * standard cache clear leaves cache://api alone, so an old thumbnail is
+     * only replaced when its name changes. 2: EXIF orientation applied (#68).
+     */
+    private const CACHE_VERSION = 2;
 
     private string $cacheDir;
     private int $maxSize;
@@ -45,7 +55,7 @@ class ThumbnailService
     public function getHash(string $sourcePath): string
     {
         $mtime = file_exists($sourcePath) ? filemtime($sourcePath) : 0;
-        return md5($sourcePath . '|' . $mtime . '|' . $this->maxSize);
+        return md5($sourcePath . '|' . $mtime . '|' . $this->maxSize . '|' . self::CACHE_VERSION);
     }
 
     /**
@@ -287,6 +297,10 @@ class ThumbnailService
      */
     private function generate(string $sourcePath, string $cachePath, string $mime): ?string
     {
+        if (!$this->withinDecodeLimits($sourcePath, $mime)) {
+            return null;
+        }
+
         $sourceImage = $this->loadImage($sourcePath, $mime);
         if (!$sourceImage) {
             return null;
@@ -297,7 +311,9 @@ class ThumbnailService
 
         // Already small enough — cache as-is so we don't re-check every time
         if ($origWidth <= $this->maxSize && $origHeight <= $this->maxSize) {
-            return $this->saveImage($sourceImage, $cachePath, $mime, $origWidth, $origHeight);
+            $image = $this->applyOrientation($sourceImage, $sourcePath, $mime);
+
+            return $this->saveImage($image, $cachePath, $mime, imagesx($image), imagesy($image));
         }
 
         // Calculate new dimensions maintaining aspect ratio
@@ -324,7 +340,116 @@ class ThumbnailService
 
         imagecopyresampled($thumb, $sourceImage, 0, 0, 0, 0, $newWidth, $newHeight, $origWidth, $origHeight);
 
-        return $this->saveImage($thumb, $cachePath, $mime, $newWidth, $newHeight);
+        // Turned after resizing: the box is square, so the size comes out the
+        // same, and rotating a 12-megapixel photo would need a second
+        // full-size copy of it in memory.
+        $thumb = $this->applyOrientation($thumb, $sourcePath, $mime);
+
+        return $this->saveImage($thumb, $cachePath, $mime, imagesx($thumb), imagesy($thumb));
+    }
+
+    /**
+     * Turn the image upright as the source's EXIF Orientation tag says.
+     * Browsers apply the tag when they show the original, but GD drops it on
+     * re-encoding, so without this a phone photo's thumbnail lies on its side
+     * (#68). Same mapping as Gregwar's applyExifOrientation(), which Grav uses
+     * for its own processed images (system.images.auto_fix_orientation).
+     */
+    private function applyOrientation(\GdImage $image, string $sourcePath, string $mime): \GdImage
+    {
+        // GD can't decode TIFF, so only a JPEG gets here with an orientation.
+        if ($mime !== 'image/jpeg') {
+            return $image;
+        }
+
+        $orientation = $this->exifOrientation($sourcePath);
+
+        $flip = match ($orientation) {
+            2, 7 => IMG_FLIP_HORIZONTAL,
+            4, 5 => IMG_FLIP_VERTICAL,
+            default => null,
+        };
+        if ($flip !== null) {
+            imageflip($image, $flip);
+        }
+
+        // imagerotate() turns counter-clockwise for a positive angle.
+        $angle = match ($orientation) {
+            3 => 180,
+            5, 6, 7 => -90,
+            8 => 90,
+            default => 0,
+        };
+
+        return $angle === 0 ? $image : (imagerotate($image, $angle, 0) ?: $image);
+    }
+
+    /**
+     * The source's Exif Orientation. Core's reader (Grav 2.2.35+) looks at that
+     * one entry only; exif_read_data() decodes every entry, and a small crafted
+     * file makes it run out of memory. Older cores fall back to it.
+     */
+    private function exifOrientation(string $sourcePath): int
+    {
+        if (method_exists(ImageFile::class, 'exifOrientation')) {
+            return ImageFile::exifOrientation($sourcePath) ?? 1;
+        }
+
+        if (!function_exists('exif_read_data')) {
+            return 1;
+        }
+        $exif = @exif_read_data($sourcePath);
+
+        return is_array($exif) ? (int) ($exif['Orientation'] ?? 1) : 1;
+    }
+
+    /**
+     * Whether the source can be decoded within the limits core checks before
+     * it decodes an image (Grav 2.2.35+): no more JPEG scans than
+     * ImageFile::MAX_JPEG_SCANS, each of which is a pass over the whole image,
+     * and no more memory than memory_limit leaves for PHP's bundled GD, where
+     * running out is a fatal error. Without those core helpers nothing is
+     * refused here.
+     */
+    private function withinDecodeLimits(string $sourcePath, string $mime): bool
+    {
+        if ($mime === 'image/jpeg'
+            && defined(ImageFile::class . '::MAX_JPEG_SCANS')
+            && method_exists(ImageFile::class, 'jpegScanCount')
+            && ImageFile::jpegScanCount($sourcePath, ImageFile::MAX_JPEG_SCANS + 1) > ImageFile::MAX_JPEG_SCANS
+        ) {
+            return false;
+        }
+
+        if (method_exists(ImageFile::class, 'decodeBytes')) {
+            $needed = ImageFile::decodeBytes($sourcePath);
+            $left = $needed !== null ? $this->gdMemoryLeft() : null;
+            if ($needed !== null && $left !== null && $needed > $left) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * What is left of memory_limit for GD, as core's ImageFile::memoryLeft()
+     * works it out. That one goes by the site's image adapter; thumbnails are
+     * always made with GD. Null when GD allocates outside memory_limit (a
+     * system libgd) or there is no limit.
+     */
+    private function gdMemoryLeft(): ?int
+    {
+        $limit = trim((string) ini_get('memory_limit'));
+        if (!(defined('GD_BUNDLED') && GD_BUNDLED) || (int) $limit <= 0) {
+            return null;
+        }
+
+        $unit = strtolower(substr($limit, -1));
+        $bytes = (float) $limit * (1024 ** max(0, (int) strpos('bkmg', $unit)));
+        $margin = defined(ImageFile::class . '::MEMORY_MARGIN') ? (int) ImageFile::MEMORY_MARGIN : 0;
+
+        return (int) $bytes - memory_get_usage(true) - $margin;
     }
 
     /**

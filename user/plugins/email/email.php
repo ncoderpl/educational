@@ -137,7 +137,8 @@ class EmailPlugin extends Plugin
     protected function sendFormEmail($form, $params, $vars, $event)
     {
         // Build message
-        $message = $this->email->buildMessage($params, $vars);
+        // Form `email` actions are page-authored and use Twig in their addresses.
+        $message = $this->email->buildMessage($params, $vars, true);
         $locator = $this->grav['locator'];
 
         if (isset($params['attachments'])) {
@@ -150,6 +151,14 @@ class EmailPlugin extends Plugin
                         $filename = $fileValues['file'];
                     } else {
                         $filename = $fileValues['path'];
+                    }
+
+                    // A NUL byte in the path makes Symfony Mime's is_file()/fopen() throw
+                    // a ValueError at send time (PHP 8.6 for is_file), which no catch
+                    // here would stop. Skip and log it like any other unusable attachment.
+                    if (is_string($filename) && strpos($filename, "\0") !== false) {
+                        $this->grav['log']->error('plugin-email: skipped a form attachment whose path contains a NUL byte');
+                        continue;
                     }
 
                     $filename = $locator->findResource($filename, true, true);
@@ -243,6 +252,19 @@ class EmailPlugin extends Plugin
         ];
         Grav::instance()->fireEvent('onEmailEngines', new Event(['engines' => $engines]));
         return (array) $engines;
+    }
+
+    /**
+     * The choices for newsletter mail: the site's own engine first, then every
+     * engine except Disabled, because newsletters that cannot be sent are
+     * switched off in the newsletter add-on, not here.
+     */
+    public static function getMarketingEngines(): array
+    {
+        $engines = static::getEngines();
+        unset($engines['none']);
+
+        return ['' => 'PLUGIN_EMAIL.MARKETING_ENGINE_SAME'] + $engines;
     }
 
     /**

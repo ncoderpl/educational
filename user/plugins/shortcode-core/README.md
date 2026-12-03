@@ -282,6 +282,12 @@ This is **important** highlighted text
 [/span]
 ```
 
+`span`, `div`, `h1` to `h6`, `figure`, `mark` and `details` also take a `lang` attribute, so screen readers and browsers know when a passage is in another language:
+
+```
+This is English, [span lang="fr"]mais ceci est en français[/span].
+```
+
 #### Columns
 
 Take advantage of powerful CSS columns support by using this shortcode
@@ -405,13 +411,15 @@ Your **Markdown** text that will appear in the notice
 [/notice]
 ```
 
-You can also specifically choose from `note`, `info`, `warning`, `tip` types which provide unique color options:
+You can also specifically choose from `info` (the default), `note`, `tip` and `warning` types which provide unique color options:
 
 ```
-[notice=warning]
+[notice type="warning"]
 Danger Will Robinson! Danger, Will Robinson!
 [/notice]
 ```
+
+The short form `[notice=warning]` works too.
 #### Figure
 
 Figure elements are the recommended way to add self-contained units of flow content, i.e. images, charts and other visual elements that can be moved away from the main flow of the document without affecting the document's meaning. Figures may include captions through the `caption` attribute. Both `id` and `class` attributes are also available.
@@ -434,10 +442,18 @@ The solution is simple, just use the shortcode version instead:
 This is a sample of text [mark]with this bit **highlighted** with _markdown_ syntax[/mark] and the rest just plain.
 ```
 
-You can also use the `class` option to specificy a specific a CSS class to add to the `<mark>` HTML tag (useful to color the marked output):
+You can also use the `class` option to color the marked output:
 
 ```
 This is a sample of text [mark class=blue]with this bit **highlighted** with _markdown_ syntax[/mark] and the rest just plain.
+```
+
+The plugin ships colors for `yellow`, `orange`, `red`, `pink`, `purple`, `blue`, `green` and `gray`. The class is added to the tag as `mark-class-<name>` (so `class=blue` gives `<mark class="mark-class-blue">`), which means you can add your own colors in your theme's CSS, e.g. `mark.mark-class-teal { background-color: #c3fae8; }`. Turn off **Enable Mark Color CSS** in the plugin settings if you'd rather style all of them yourself.
+
+For a one-off color, use `color` with any CSS color value:
+
+```
+This is [mark color="#c5e3ff"]highlighted in light blue[/mark].
 ```
 
 It also works great in code blocks:

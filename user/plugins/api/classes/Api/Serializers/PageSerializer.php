@@ -13,6 +13,7 @@ use Grav\Common\Page\Interfaces\PageInterface;
 use Grav\Common\Page\Markdown\Excerpts;
 use Grav\Common\Utils;
 use Grav\Plugin\Api\Services\FrontmatterReader;
+use Grav\Plugin\Api\Services\PageTemplate;
 use Grav\Plugin\Api\Services\ModularTemplates;
 
 class PageSerializer implements SerializerInterface
@@ -60,11 +61,24 @@ class PageSerializer implements SerializerInterface
         $headerTitle = $headerArr['title'] ?? null;
         $headerMenu = $headerArr['menu'] ?? null;
 
+        // Grav 2.2.29+: a page under an unpublished parent with
+        // `cascade_unpublish` is unpublished by that parent, and core's
+        // published() then reads false. `published` stays the page's OWN
+        // value, so its toggle keeps showing what is in its frontmatter, and
+        // `unpublished_by` names the ancestor (raw route) that hides it.
+        $unpublishedBy = method_exists($resource, 'unpublishedBy') ? $resource->unpublishedBy() : null;
+
         $published = array_key_exists('published', $headerArr)
             ? (bool) $headerArr['published']
-            : $resource->published();
+            : ($unpublishedBy === null ? $resource->published() : null);
+        $publishWindow = $this->publishWindow($headerArr, $published ?? true);
+        // Hidden by a parent and no `published:` of its own: only its dates decide.
+        $published ??= $publishWindow['publish_state'] === 'published';
 
         $data = [
+            // Permanent id of the page folder (Grav 2.2.15+ page ids), null
+            // when the folder has none or the core predates page ids.
+            'uuid' => $resource instanceof \Grav\Common\Page\Interfaces\PageUuidInterface ? $resource->uuid() : null,
             'route' => $resource->route(),
             // Structural route — for the home page, route() returns the
             // public alias '/' but rawRoute() returns the actual page like
@@ -88,7 +102,12 @@ class PageSerializer implements SerializerInterface
             'folder' => $resource->folder(),
             'title' => is_string($headerTitle) && $headerTitle !== '' ? $headerTitle : $resource->title(),
             'menu' => is_string($headerMenu) && $headerMenu !== '' ? $headerMenu : (is_string($headerTitle) && $headerTitle !== '' ? $headerTitle : $resource->menu()),
-            'template' => $resource->template(),
+            // The template core renders with. A Flex-indexed page in a listing
+            // can arrive with an empty header, and its template() then falls
+            // back to the file's name (`item` for an `item.md` that says
+            // `template: blogpost`), so the header read above is asked first
+            // (admin2#201).
+            'template' => PageTemplate::of($resource, $headerArr),
             'language' => $resource->language(),
             'header' => $headerArr,
             'taxonomy' => $resource->taxonomy(),
@@ -109,7 +128,8 @@ class PageSerializer implements SerializerInterface
             // dates entirely (a scheduled page reads true and looks live).
             // These three fields are purely additive — `published` keeps
             // exactly the value it has always had (admin2#2523).
-            ...$this->publishWindow($headerArr, $published),
+            ...$publishWindow,
+            'unpublished_by' => is_string($unpublishedBy) && $unpublishedBy !== '' ? $unpublishedBy : null,
             'visible' => array_key_exists('visible', $headerArr) ? (bool)$headerArr['visible'] : $resource->visible(),
             'routable' => $resource->routable(),
             'date' => $this->formatTimestamp($resource->date()),
@@ -133,7 +153,7 @@ class PageSerializer implements SerializerInterface
         // flagged: an unknown type falls back to the theme's default template,
         // and headless sites use types no theme knows.
         if ($options['include_template_state'] ?? true) {
-            $data['template_missing'] = $this->templateMissing($resource);
+            $data['template_missing'] = $this->templateMissing($resource, $data['template']);
         }
 
         if ($includeTranslations) {
@@ -150,10 +170,10 @@ class PageSerializer implements SerializerInterface
             // tell whether each language is backed by an EXPLICIT file
             // (default.<lang>.md) or by the implicit default.md fallback.
             $pagePath = $resource->path();
-            // Modules report their template as `modular/<name>`, but the file
-            // on disk is `<name>.md` / `<name>.<lang>.md`, so only the last
-            // segment names the file.
-            $template = $resource->template() ? basename((string) $resource->template()) : '';
+            // The files are named after the page's file type, never its
+            // template: `item.md` with `template: blogpost` translates to
+            // `item.de.md`, and a module's template is `modular/<name>`.
+            $template = PageTemplate::fileType($resource);
             $data['has_default_file'] = $pagePath && $template
                 ? is_file($pagePath . '/' . $template . '.md')
                 : false;
@@ -214,13 +234,11 @@ class PageSerializer implements SerializerInterface
      * template is the one core renders with: `Page::template()`, which is the
      * `template` header when there is one and the file's name otherwise.
      */
-    private function templateMissing(PageInterface $resource): bool
+    private function templateMissing(PageInterface $resource, string $template): bool
     {
         if (!$resource->isModule()) {
             return false;
         }
-
-        $template = $resource->template();
 
         return is_string($template) && $template !== ''
             && ($this->modularTemplates ??= new ModularTemplates(Grav::instance()))->isMissing($template);
@@ -422,6 +440,9 @@ class PageSerializer implements SerializerInterface
         }
 
         if (is_string($timestamp) && !is_numeric($timestamp)) {
+            if (strlen($timestamp) > 256) {
+                return null;
+            }
             $parsed = strtotime($timestamp);
             if ($parsed === false) {
                 return null;

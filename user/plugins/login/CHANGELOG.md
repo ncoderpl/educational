@@ -1,3 +1,159 @@
+# v3.13.10
+## 12/01/2026
+
+1. [](#bugfix)
+    * The logged-in account menu opens as a floating panel in any theme, instead of pushing the header taller in themes (or older Quark 2 versions) that don't style it. Thanks @ZapicoFormacion [#353](https://github.com/getgrav/grav-plugin-login/issues/353)
+
+# v3.13.9
+## 11/30/2026
+
+1. [](#improved)
+    * The logged-in status in a theme's header is a menu: the account name opens Profile and Logout links. It carries no styling of its own, so a theme styles it through the `login-status-*` classes (Quark 2 does), and a theme that overrides `partials/login-status.html.twig` keeps its own version. Thanks @ZapicoFormacion [#353](https://github.com/getgrav/grav-plugin-login/issues/353)
+    * Spanish translations for the 2FA panel and its messages, and for the profile's password labels. Thanks @ZapicoFormacion [#357](https://github.com/getgrav/grav-plugin-login/issues/357)
+1. [](#bugfix)
+    * The 2FA QR code names the account after the site title (or host) and the username, such as `My Site:admin`, instead of showing every site as `Grav` with the title as the account. Authenticator apps already set up keep working. Thanks @ZapicoFormacion [#356](https://github.com/getgrav/grav-plugin-login/issues/356)
+    * The profile, registration, password reset and login-by-link pages take their field labels from the plugin's translations instead of showing English field names such as "Fullname", and the profile no longer repeats "Passkeys" under its heading. Thanks @ZapicoFormacion [#354](https://github.com/getgrav/grav-plugin-login/issues/354)
+    * The 2FA step of the login page no longer shows the field names `2fa_instructions` and `2fa_code` as labels, and the code field is labelled "Verification code". Thanks @ZapicoFormacion [#355](https://github.com/getgrav/grav-plugin-login/issues/355)
+
+# v3.13.8
+## 11/24/2026
+
+1. [](#bugfix)
+    * A login page request that posts `task` as a list instead of text no longer causes an error page
+    * A dump of a login event, such as the debugger's, now holds only its status, username, message and redirect, never the submitted password, the account or the session
+    * Error messages from login tasks are escaped before they are shown on the page
+    * A remember-me cookie no longer signs in to an account that was deleted and created again under the same username
+    * A profile save no longer writes back an older copy of the account's state, access, groups, password or passkeys, such as a passkey removed or access taken away since the session started
+
+# v3.13.7
+## 11/24/2026
+
+1. [](#new)
+    * The Admin2 trusted-host warning now has a button that sets Site Host to the address you're using in one click, saved to the environment you're working in, and a button that opens the Login settings
+1. [](#bugfix)
+    * [security] Only a Site Host or Custom Base URL with `https://` (or `http://`) counts as a trusted host. A value without a scheme left email links on the request host, while the admin warning was hidden and "Require Trusted Host" let the email through; it is now treated as not set
+
+# v3.13.6
+## 11/20/2026
+
+1. [](#improved)
+    * Added PHP 8.6 compatibility (while keeping PHP 7.3+ support): rejected NUL bytes in usernames before they reach account storage on login (`UserLoginEvent`, login by email), password reset (`Controller::taskReset()`), registration (`processUserRegistration()`, `Login::validateField()`), activation, email-change and magic-link URLs, and Admin2 user row actions, so PHP 8.6 filesystem `ValueError` exceptions give the usual failed-login, invalid-link or invalid-username answers instead of 500s; and added `Php86CompatibilityTest` with a check that the plugin source keeps to PHP 7.3 syntax
+1. [](#bugfix)
+    * Fixed a fatal parse error on PHP 7.3 (Grav 1.7) since 3.13.4: replaced the `??=` in the 2FA code check and the `match` in `SignOutController`
+
+# v3.13.5
+## 11/19/2026
+
+1. [](#bugfix)
+    * On Grav 2 the profile page's 2-Factor Authentication section showed even with **2FA Enabled** off. Its condition read `config.plugins.login.twofa_enabled`, which Grav 2's Twig sandbox keeps out of form conditions (plugin settings hold secrets), and a condition the sandbox refuses counts as true. The plugin now gives forms a `twofa_enabled` variable, as it does `passkeys_enabled`, and the profile form uses `condition: twofa_enabled`. A site with its own profile form should change its condition the same way
+
+# v3.13.4
+## 11/19/2026
+
+1. [](#bugfix)
+    * Turning on 2-Factor Authentication from the profile page now checks a code from your authenticator app before 2FA goes on. Before, nothing checked that the app and the account had the same secret: the first QR code shown was never saved, so anyone who scanned it, or scanned one and then pressed Regenerate, could end up with 2FA on and a secret their app didn't have, and be locked out at the next sign-in
+1. [](#improved)
+    * The profile page's 2-Factor Authentication section is now a panel that works the same way as Admin Next's: **Enable 2FA** shows the QR code and secret, **Verify & Enable** turns 2FA on once a code from the app checks out, and while it's on, **Regenerate** and **Disable** each ask for the current code. Each step happens on the spot (tasks `login.regenerate2FASecret`, `login.twofaEnable` and `login.twofaDisable`) and says what happened, so 2FA no longer rides on the profile form's Save button, and the Yes/No toggle and the separate "Current 2FA code" field are gone. A new secret, from Enable or Regenerate, leaves 2FA off until a code from it is verified. A site with its own profile form needs only its `2fa_secret` field: a `twofa_enabled` toggle still in the form is hidden and what it posts is ignored, and a `twofa_code` field draws nothing. The panel needs no jQuery
+    * For other plugins: `Login::verifyNewTwoFactorCode()` and `newTwoFactorCodeError()` check a code against a secret being set up, `storedTwoFactorSecret()` reads the account's saved secret, and `Login::cleanTwoFactorSecret()` and `cleanTwoFactorCode()` tidy what was typed or posted. 2FA codes typed with a space, as apps show them ("123 456"), are now accepted
+
+# v3.13.3
+## 11/17/2026
+
+1. [](#new)
+    * **Remember every sign-in** (`rememberme.always`): keeps people signed in after every sign-in on the site, by password, passkey, magic link or a sign-in service, without a "Remember Me" checkbox, which the login form then hides. Useful for a sign-in form that has no checkbox, such as a store's. Admin sign-ins aren't affected. Off by default
+
+# v3.13.2
+## 11/16/2026
+
+1. [](#bugfix)
+    * A login no longer gets a "remember me" cookie while "Remember me" is off. Before, a request that asked for one, or a login through a plugin such as Login OAuth2, still got it, and the cookie worked once "Remember me" was turned on again
+    * Signing in with a passkey with "Remember me" ticked now keeps you signed in, as signing in with a password does. The box was ignored, so a passkey sign-in was never remembered
+
+# v3.13.1
+## 11/09/2026
+
+1. [](#bugfix)
+    * Failed logins sent at the same moment are now all counted, and no more get through than `max_login_count` allows. Before, a burst of simultaneous wrong passwords could get past the limit and most of them were never recorded, so the account wasn't locked
+    * Wrong 2FA codes and passkey requests sent at the same moment are limited the same way
+1. [](#improved)
+    * For other plugins: `RateLimiter::attempt()` checks the limit and records an attempt in one step, and `RateLimiter::synchronized()` runs code holding the limiter's lock
+
+# v3.13.0
+## 11/07/2026
+
+1. [](#new)
+    * **Sign out everywhere**: you can now sign a user out of all their browsers and Admin2 at once, including yourself to end your other sessions. Their account, password and API keys stay as they are. Find it in Admin2's Users list, in the plugin settings (for all users) or as `bin/plugin login sign-out`
+    * For other plugins: `Login::signOutEverywhere()`, `signOutAccounts()`, `signOutEveryone()` and `getAccounts()`; `Login::sessionSignOutReason()` says why a session has to sign in again, and `Login::endOtherSessions()` takes the reason as its third argument
+1. [](#bugfix)
+    * A password change while "Remember me" is off now also deletes the account's "remember me" cookies, so turning it on again doesn't bring them back
+    * A browser signed out for another reason than a password change (e.g. an email change, or its account disabled through the API) is no longer told that its password was changed
+    * Changing your own password from a browser with a "remember me" cookie no longer brings back the other browsers' "remember me" cookies
+
+# v3.12.1
+## 11/03/2026
+
+1. [](#new)
+    * New **Show Password Form** setting (`show_password_form`) to hide the username and password form on the site login page, to offer only other login options such as single sign-on buttons. It only hides the form; password logins still work, and the "Sign in with a passkey" button stays
+1. [](#improved)
+    * The "Login by link" button shows only while the Email plugin can send the link
+    * The plugin settings are grouped into sections by topic. Settings that moved:
+        * **Redirect to login** and **Redirect after login**: Options → Routes › Login
+        * **Redirect after logout**: Options → Routes › Logout
+        * **Magic-link TTL**: Security › Magic Link → Options › Login Methods
+        * **Max magic-link requests count** and **interval**: Security › Magic Link → Security › Rate Limits
+        * **Failed passkey attempts** and **Failed passkey attempts window**: Security › Passkeys → Security › Rate Limits
+        * **Max registration attempts count** and **interval**: User Registration → Security › Rate Limits
+        * **Validate double entered password**: User Registration › Options → User Registration › Registration fields
+        * **Set the user as disabled**, **Send activation email**, **Manually Enable** and **Login the user after registration**: User Registration › Options → User Registration › Account Activation
+        * **Send notification email** and **Send welcome email**: User Registration › Options → User Registration › Emails
+
+# v3.12.0
+## 11/03/2026
+
+1. [](#new)
+    * Passkeys (Grav 2 only, off by default: `passkeys.enabled`). An account adds passkeys on its profile page and signs in with one, from 1Password, iCloud Keychain, Google Password Manager, Windows Hello or a security key, without its password. A passkey is both steps at once, so it skips the 2-Factor Authentication code, and at the 2FA step after a password it can stand in for the code. Passkeys are stored on the account, so the same passkey signs in to the site and to Admin2
+    * The login form offers passkeys in the username field's autofill and as a "Sign in with a passkey" button, shown only in browsers that can use one (HTTPS)
+    * Adding or removing a passkey asks for the current password (or, for an account without one, the current 2FA code), and `passkeys`/`webauthn_id` can't be set through the profile form
+    * New settings: `passkeys.rp_id` and `passkeys.origin` for sites behind a proxy or sharing passkeys across subdomains, and per-IP limits for failed and started passkey ceremonies (`passkey_attempts`, `passkey_options`)
+    * `Login::passkeys()` gives other plugins the passkey service, and the `onUserPasskeyAdded` / `onUserPasskeyRemoved` events fire on changes
+1. [](#improved)
+    * Ships lbuchs/webauthn for the passkey checks. It is only loaded on Grav 2 with PHP 8, so the plugin still installs and runs on Grav 1.7 and PHP 7.3
+
+# v3.11.2
+## 10/31/2026
+
+1. [](#bugfix)
+    * [security] The security fixes below were found by Anthropic's OSS Scanner
+    * [security] The 2-Factor Authentication secret and QR code now show only on a member's own account
+    * [security] Different spellings of one account name, such as capital letters or its email address, now share one sign-in attempt limit
+    * [security] Email addresses containing template code are no longer accepted when registering, saving a profile or changing an email address
+    * [security] Protected page media is now checked against the page that file is served from
+
+# v3.11.1
+## 10/29/2026
+
+1. [](#improved)
+    * [security] The profile page asks for your current password before a new email address, the same way it does before a new password, while an account with no password yet (one made by a sign-in service or a magic link) can still change its email without one. A site with its own profile form needs the `current_password` field for this, as it does for password changes
+    * [security] Asking for a new email address now sends the old address a notice with the new one partly hidden (`an***@example.com`) and a link that cancels the change. The link works once, stops the confirm link working too, and signs the account out everywhere else, since "this wasn't me" means someone else may be signed in. Sent only when `profile.verify_email_change` is on
+2. [](#bugfix)
+    * [security] Confirming an email change now signs the account out of every other browser, API token and remember-me cookie, so a session someone else took over ends once the owner confirms. The browser that opened the link stays signed in when it's the owner's
+
+# v3.11.0
+## 10/23/2026
+
+1. [](#improved)
+    * The profile page asks for your current password before a new one, and for the new one twice, while an account with no password yet (one made by a sign-in service) can set its first without one
+    * [security] Wrong current passwords on the profile page count toward the same lockout as failed sign-ins, so the form can't be used to guess a password
+    * Changing or resetting your password signs your account out of every other browser, API token and remember-me cookie, and the browser you changed it in stays signed in
+    * A site with its own profile form needs a `current_password` field (type `current_password`) for its members to keep changing their password, and gets the check on a repeated password by adding `password_confirm`
+    * [security] Turning off 2-Factor Authentication on the profile page, or regenerating its secret while it is on, now takes the current code from your authenticator app, so a signed-in session alone can't remove or replace it
+    * A site with its own profile form adds a `twofa_code` field (type `twofa_code`) to its 2-Factor Authentication section so members can still turn it off or regenerate it
+2. [](#bugfix)
+    * The profile page shows 2-Factor Authentication as it is stored after it was turned on or off in the admin or another browser, instead of writing the old setting back on the next save
+    * [security] An account that has set up 2-Factor Authentication is now asked for its code at the site login, by a remember-me cookie and by a magic link even when the global 2-Factor Authentication setting is off, matching the Admin sign-in. The setting now only decides whether the profile page offers the setup
+    * Turning 2-Factor Authentication on from the profile page without a saved secret now asks you to press Regenerate first, instead of saving an account that is never asked for a code
+    * [security] An invitation link can only create one account, even when several registrations arrive at the same moment. Thanks @yssoe
+
 # v3.10.1
 ## 10/16/2026
 

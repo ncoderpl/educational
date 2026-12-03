@@ -10,10 +10,12 @@ use Grav\Common\User\DataUser\User as DataUser;
 use Grav\Common\User\Interfaces\UserCollectionInterface;
 use Grav\Common\User\Interfaces\UserInterface;
 use Grav\Common\Utils;
+use Grav\Common\Yaml;
 use Grav\Framework\Collection\ArrayCollection;
 use Grav\Framework\Flex\FlexDirectory;
 use Grav\Framework\Flex\Interfaces\FlexCollectionInterface;
 use Grav\Plugin\Api\Auth\ApiKeyManager;
+use Grav\Plugin\Api\Auth\JwtAuthenticator;
 use Grav\Plugin\Api\Exceptions\ApiException;
 use Grav\Plugin\Api\Exceptions\ConflictException;
 use Grav\Plugin\Api\Exceptions\ForbiddenException;
@@ -69,8 +71,12 @@ class UsersController extends AbstractApiController
         // Two-factor state only changes through the /2fa endpoints, which
         // check a code; a plain PATCH must never switch it on or off.
         'twofa_enabled', 'twofa_secret',
+        // Passkeys only change through the /passkeys endpoints (Login's
+        // Passkeys service). Writing them here would let anyone who can edit
+        // an account plant a passkey of their own on it.
+        'passkeys', 'webauthn_id',
         // Credentials / identity — never mass-assigned through the sweep.
-        'password', 'hashed_password', 'username',
+        'password', 'current_password', 'hashed_password', 'username',
         // Server-managed bookkeeping.
         'authenticated', 'authorized', 'created', 'modified', 'api_tokens_valid_after',
     ];
@@ -948,7 +954,7 @@ class UsersController extends AbstractApiController
         // global setting between fetch and save.
         $etag = $this->generateEtag($data);
 
-        return ApiResponse::create($this->withTwofaCapability($data), 200, ['ETag' => '"' . $etag . '"']);
+        return ApiResponse::create($this->withAccountFlags($data, $user), 200, ['ETag' => '"' . $etag . '"']);
     }
 
     public function create(ServerRequestInterface $request): ResponseInterface
@@ -957,6 +963,7 @@ class UsersController extends AbstractApiController
 
         $body = $this->getRequestBody($request);
         $this->requireFields($body, ['username', 'password', 'email']);
+        $this->validateEmailType($body);
 
         $username = $body['username'];
 
@@ -967,7 +974,7 @@ class UsersController extends AbstractApiController
         // characters \ / ? * : ; { } and line breaks. Keep a 3-64 length
         // bound for a friendlier message and to match the admin-next UI hint.
         $length = mb_strlen((string) $username);
-        if ($length < 3 || $length > 64 || !DataUser::isValidUsername((string) $username)) {
+        if ($length < 3 || $length > 64 || str_contains((string) $username, "\0") || !DataUser::isValidUsername((string) $username)) {
             throw new ValidationException(
                 'Invalid username format.',
                 [['field' => 'username', 'message' => 'Username must be 3-64 characters, cannot start with a period or contain "..", and cannot contain \\ / ? * : ; { } or a line break.']],
@@ -1004,6 +1011,10 @@ class UsersController extends AbstractApiController
             // which a bare isSuperAdmin() would have let through (GHSA-jrm3-jpp7-3gmx).
             if (!$this->isSuperWithinScope($request) && $this->accessGrantsSuper($body['access'])) {
                 throw new ForbiddenException('Granting super-admin access requires super-admin privileges.');
+            }
+            // Nor any other permission the creator doesn't hold themselves.
+            if (is_array($body['access'])) {
+                $this->assertCanGrantAccess($request, $body['access']);
             }
             $user->set('access', $body['access']);
         }
@@ -1086,6 +1097,8 @@ class UsersController extends AbstractApiController
 
         $body = $this->getRequestBody($request);
 
+        $this->validateEmailType($body);
+
         if (empty($body)) {
             throw new ValidationException('Request body must contain fields to update.');
         }
@@ -1129,6 +1142,13 @@ class UsersController extends AbstractApiController
             if (isset($body['access']) && $this->accessGrantsSuper($body['access'])) {
                 throw new ForbiddenException('Granting super-admin access requires super-admin privileges.');
             }
+
+            // Nor grant anything else the manager doesn't hold. Entries the
+            // account already has are left alone, so editing an account that
+            // holds more than the manager still works.
+            if (isset($body['access']) && is_array($body['access'])) {
+                $this->assertCanGrantAccess($request, $body['access'], $user->get('access'));
+            }
         }
 
         // The counterpart of delete()'s self guard: a disabled account loses its
@@ -1154,12 +1174,47 @@ class UsersController extends AbstractApiController
             $allowedFields = array_merge($allowedFields, $superFields);
         }
 
+        // A new password must meet the policy, and changing your own takes your
+        // current password too, whatever permissions you hold, so a stolen
+        // session or token can't lock the owner out. An account with no
+        // password yet (one created by a sign-in service) sets its first
+        // without one. An admin setting someone else's password needs only
+        // api.users.write, as before. Checked before anything is written.
+        $passwordChanged = isset($body['password']) && $body['password'] !== '';
+        if ($passwordChanged) {
+            if (!is_string($body['password'])) {
+                throw new ValidationException('The password must be a string.', [
+                    ['field' => 'password', 'message' => 'The password must be a string.'],
+                ]);
+            }
+            PasswordPolicyService::assertValid($this->config, $body['password']);
+            if ($isSelf) {
+                $this->assertCurrentPassword($request, $user, $body['current_password'] ?? null);
+            }
+        }
+
         // Someone changing their own address has to prove the new one first,
         // whatever permissions they hold, so it waits as `email_pending` until
         // the link mailed to it is opened. Checked before anything is written,
         // so a refused or rate limited change leaves the rest of the request
         // unsaved too. An admin editing another account saves at once.
-        $oldEmail = mb_strtolower(trim((string) $user->get('email', '')));
+        $storedEmail = $user->get('email', '');
+        $oldEmail = is_string($storedEmail) ? mb_strtolower(trim($storedEmail)) : '';
+
+        // Your own new address needs your current password too, as a new
+        // password does and as the Login plugin's profile form asks (3.11.1):
+        // whoever holds a signed-in session must not be able to move the
+        // account to an address they control. Asked once when both change.
+        if ($isSelf && !$passwordChanged && isset($body['email']) && is_string($body['email'])
+            && mb_strtolower(trim($body['email'])) !== $oldEmail) {
+            $this->assertCurrentPassword(
+                $request,
+                $user,
+                $body['current_password'] ?? null,
+                'Enter your current password to change your email address.'
+            );
+        }
+
         $pendingEmail = null;
         if ($isSelf && isset($body['email']) && is_string($body['email'])) {
             $pendingEmail = $this->screenOwnEmailChange($user, $body['email']);
@@ -1196,22 +1251,25 @@ class UsersController extends AbstractApiController
         // this only touches extra, non-reserved blueprint fields (admin2#138).
         $this->applyCustomAccountFields($user, $body);
 
-        // Hash password if provided
-        $passwordChanged = isset($body['password']) && $body['password'] !== '';
+        // Hash password if provided. A plain-text password left in the account
+        // file would otherwise be hashed over the new one when it saves.
         if ($passwordChanged) {
-            PasswordPolicyService::assertValid($this->config, (string) $body['password']);
             $user->set('hashed_password', Authentication::create($body['password']));
+            $user->set('password', null);
         }
 
         // Invalidate every outstanding API token for this account when its
         // password changes or it gets disabled. Stamping the cutoff is the kill
         // switch JwtAuthenticator checks on each request, so a stolen access or
         // refresh token can't outlive a password reset or account lockout.
-        // GHSA-m8g9-wxhx-6f86.
+        // GHSA-m8g9-wxhx-6f86. A password change also signs the account's other
+        // browsers out (Login plugin 3.11.0 or later).
         $disabledNow = in_array('state', $allowedFields, true)
             && array_key_exists('state', $body)
             && $user->get('state') === 'disabled';
-        if ($passwordChanged || $disabledNow) {
+        if ($passwordChanged) {
+            $this->endOtherSessions($user, $isSelf);
+        } elseif ($disabledNow) {
             $user->set('api_tokens_valid_after', time());
         }
 
@@ -1236,6 +1294,16 @@ class UsersController extends AbstractApiController
             $meta = ['message' => $this->startEmailChange($user, $pendingEmail)];
         }
 
+        // The cutoff just stamped also ends the token this request came with,
+        // so someone changing their own password gets a fresh pair and stays
+        // signed in. A browser session was kept by endOtherSessions(), and an
+        // API key isn't affected by the cutoff.
+        if ($passwordChanged && $isSelf && $request->getAttribute('api_auth_method') === 'jwt') {
+            $meta = ($meta ?? []) + [
+                'tokens' => $this->buildTokenPair(new JwtAuthenticator($this->grav, $this->config), $user),
+            ];
+        }
+
         $data = $this->serializeUser($user);
 
         return $this->respondWithEtag(
@@ -1243,7 +1311,7 @@ class UsersController extends AbstractApiController
             // the save response — leave it out and the panel disappears until
             // the next page load. Kept out of the ETag for the reason show()
             // explains.
-            $this->withTwofaCapability($data),
+            $this->withAccountFlags($data, $user),
             200,
             ['users:update:' . $username, 'users:list'],
             $this->generateEtag($data),
@@ -1293,7 +1361,8 @@ class UsersController extends AbstractApiController
         }
 
         $newEmail = trim($email);
-        $oldEmail = trim((string) $user->get('email', ''));
+        $storedEmail = $user->get('email', '');
+        $oldEmail = is_string($storedEmail) ? trim($storedEmail) : '';
         if ($newEmail === '' || mb_strtolower($newEmail) === mb_strtolower($oldEmail)) {
             return null;
         }
@@ -1416,7 +1485,7 @@ class UsersController extends AbstractApiController
         $data = $this->serializeUser($user);
 
         return $this->respondWithEtag(
-            $this->withTwofaCapability($data),
+            $this->withAccountFlags($data, $user),
             200,
             ['users:update:' . $user->username, 'users:list'],
             $this->generateEtag($data),
@@ -1435,11 +1504,102 @@ class UsersController extends AbstractApiController
      * @param array<string, mixed> $data
      * @return array<string, mixed>
      */
-    private function withTwofaCapability(array $data): array
+    private function withAccountFlags(array $data, UserInterface $user): array
     {
         $data['twofa_global_enabled'] = class_exists(\Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth::class);
+        // Whether the account has a password of its own. One created by a
+        // sign-in service may not, and then setting your first password needs
+        // no current one.
+        $data['has_password'] = $this->accountHasPassword($user);
 
         return $data;
+    }
+
+    /**
+     * Whether the account has a password: a hash, or a plain-text one still
+     * sitting in the account file (Grav hashes it on the next sign-in).
+     */
+    private function accountHasPassword(UserInterface $user): bool
+    {
+        $hash = $user->get('hashed_password');
+        $plain = $user->get('password');
+
+        return (is_string($hash) && $hash !== '') || (is_string($plain) && $plain !== '');
+    }
+
+    /**
+     * Refuse a change of your own password or email unless `current_password` is right.
+     * Each try counts against the Login plugin's sign-in limits for the
+     * account and the IP (429 once they are used up), so this can't be used to
+     * guess the password, and a right one clears the count like a sign-in.
+     * An account with no password yet passes without one.
+     */
+    private function assertCurrentPassword(
+        ServerRequestInterface $request,
+        UserInterface $user,
+        mixed $current,
+        string $requiredMessage = 'Enter your current password to set a new one.',
+    ): void {
+        if (!$this->accountHasPassword($user)) {
+            return;
+        }
+
+        if (!is_string($current) || $current === '') {
+            $message = $requiredMessage;
+            throw new ValidationException($message, [['field' => 'current_password', 'message' => $message]]);
+        }
+
+        $username = (string) $user->username;
+        $login = isset($this->grav['login']) ? $this->grav['login'] : null;
+        $limited = is_object($login) && method_exists($login, 'checkLoginRateLimit');
+        if ($limited) {
+            $wait = (int) $login->checkLoginRateLimit($username);
+            if ($wait > 0) {
+                throw new TooManyRequestsException(
+                    sprintf('Too many wrong passwords. Try again in %d minutes.', $wait),
+                    $wait * 60,
+                );
+            }
+        }
+
+        if (!$this->passwordMatches($user, $current)) {
+            $this->fireEvent('onApiUserLoginFailure', [
+                'username' => $username,
+                'reason' => 'current_password',
+                'ip' => $this->getRequestIp($request),
+            ]);
+            $message = 'The current password is not correct.';
+            throw new ValidationException($message, [['field' => 'current_password', 'message' => $message]]);
+        }
+
+        if ($limited && method_exists($login, 'resetLoginRateLimit')) {
+            $login->resetLoginRateLimit($username);
+        }
+    }
+
+    /**
+     * Check a password against the account without saving anything, the way
+     * core's authenticate() does: a plain-text password still in the file is
+     * compared as is, and an account with no hash still runs a hash check so
+     * the time taken gives nothing away.
+     */
+    private function passwordMatches(UserInterface $user, string $password): bool
+    {
+        $plain = $user->get('password');
+        if (is_string($plain) && $plain !== '') {
+            return hash_equals($plain, $password);
+        }
+
+        $hash = $user->get('hashed_password');
+        if (!is_string($hash) || $hash === '') {
+            $default = (string) $this->config->get('system.security.default_hash', '');
+            if ($default !== '') {
+                Authentication::verify($password, $default);
+            }
+            return false;
+        }
+
+        return Authentication::verify($password, $hash) > 0;
     }
 
     public function delete(ServerRequestInterface $request): ResponseInterface
@@ -1467,11 +1627,15 @@ class UsersController extends AbstractApiController
 
         $this->fireEvent('onApiBeforeUserDelete', ['user' => $user]);
 
-        // Remove user file
-        $file = $user->file();
-        if ($file) {
-            $file->delete();
+        // Remove the account through the accounts collection: a Flex account has no
+        // file() to delete, and both account types take the per-account lock there.
+        if (!$this->grav['accounts']->delete($username)) {
+            throw new \RuntimeException('Failed to delete user account.');
         }
+
+        // The account's API keys go with it, so they can't sign in to a later
+        // account given the same username.
+        (new ApiKeyManager())->revokeAllFor($username);
 
         $this->fireEvent('onApiUserDeleted', ['username' => $username]);
 
@@ -1491,6 +1655,9 @@ class UsersController extends AbstractApiController
         $currentUser = $this->getUser($request);
         if ($currentUser->username !== $username) {
             $this->requirePermission($request, 'api.users.write');
+        } else {
+            // The self path needs api.access, like every other self-service route.
+            $this->requirePermission($request, 'api.access');
         }
         // Sibling gap found alongside GHSA-985r-mpj8-5rqw: overwriting a
         // super-admin's avatar re-saves their account from a lesser caller.
@@ -1576,18 +1743,21 @@ class UsersController extends AbstractApiController
         $currentUser = $this->getUser($request);
         if ($currentUser->username !== $username) {
             $this->requirePermission($request, 'api.users.write');
+        } else {
+            // The self path needs api.access, like every other self-service route.
+            $this->requirePermission($request, 'api.access');
         }
         // Sibling gap found alongside GHSA-985r-mpj8-5rqw.
         $this->requireNotSuperTarget($request, $user);
 
-        // Delete avatar file(s)
+        // Delete avatar file(s). The path comes from the account file, so only a
+        // file inside the avatars folder is removed, never one it points at elsewhere.
         $avatar = $user->get('avatar');
         if (is_array($avatar)) {
             foreach ($avatar as $entry) {
-                if (is_array($entry) && isset($entry['path'])) {
-                    // path is relative to Grav root (e.g. user/accounts/avatars/file.jpg)
-                    $filePath = GRAV_ROOT . '/' . $entry['path'];
-                    if (file_exists($filePath)) {
+                if (is_array($entry)) {
+                    $filePath = UserSerializer::storedAvatarFile($entry['path'] ?? null, 'account://avatars');
+                    if ($filePath !== null) {
                         @unlink($filePath);
                     }
                 }
@@ -1631,6 +1801,16 @@ class UsersController extends AbstractApiController
                 '2FA Not Available',
                 'The Login plugin with 2FA support must be installed.'
             );
+        }
+
+        // A new secret also switches 2FA off until a code for it is verified,
+        // so on your own account, with 2FA on, it takes a current code, the
+        // same as POST /2fa/disable. Otherwise a signed-in session could drop
+        // the second factor without it. An admin resetting someone else's
+        // (lost-device recovery) needs no code.
+        if ($currentUser->username === $username && $this->hasActiveTwoFactor($user)) {
+            $body = $this->getRequestBody($request);
+            $this->assertCurrentTwoFactorCode($user, $body['code'] ?? null);
         }
 
         $twoFa = new \Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth();
@@ -1743,11 +1923,12 @@ class UsersController extends AbstractApiController
         $user = $this->loadUserOrFail($username);
         $this->requireNotSuperTarget($request, $user);
 
-        if ($isSelf && !$isAdmin) {
-            // Self-disable without admin privilege requires code verification.
-            $body = $this->getRequestBody($request);
-            $this->requireFields($body, ['code']);
-
+        // Turning off your own 2FA takes a current code, whatever permissions
+        // you hold: user-management rights are for other people's accounts
+        // (lost-device recovery), and skipping the code on your own let a
+        // signed-in session of a manager drop its second factor. Nothing to
+        // prove when 2FA isn't on.
+        if ($isSelf && $this->hasActiveTwoFactor($user)) {
             if (!class_exists(\Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth::class)) {
                 throw new \Grav\Plugin\Api\Exceptions\ApiException(
                     500,
@@ -1756,11 +1937,8 @@ class UsersController extends AbstractApiController
                 );
             }
 
-            $secret = (string) $user->get('twofa_secret');
-            $twoFa = new \Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth();
-            if (!$secret || !$twoFa->verifyCode($secret, (string) $body['code'])) {
-                throw new ValidationException('Invalid 2FA code.');
-            }
+            $body = $this->getRequestBody($request);
+            $this->assertCurrentTwoFactorCode($user, $body['code'] ?? null);
         }
 
         $user->set('twofa_enabled', false);
@@ -1773,6 +1951,240 @@ class UsersController extends AbstractApiController
         ]);
 
         return ApiResponse::create(['twofa_enabled' => false]);
+    }
+
+    /** Whether the account has 2FA switched on with a secret to check codes against. */
+    private function hasActiveTwoFactor(UserInterface $user): bool
+    {
+        return (bool) $user->get('twofa_enabled') && (string) $user->get('twofa_secret') !== '';
+    }
+
+    /**
+     * Refuse unless `$code` is a current code for the account's 2FA secret.
+     * Wrong codes count against the Login plugin's 2FA limit for the account
+     * (429 once it is used up), the same counter the sign-in challenge uses,
+     * so the six digits can't be guessed through here.
+     */
+    private function assertCurrentTwoFactorCode(UserInterface $user, mixed $code): void
+    {
+        $code = is_string($code) || is_int($code) ? trim((string) $code) : '';
+        if ($code === '') {
+            $message = 'Enter the current code from your authenticator app.';
+            throw new ValidationException($message, [['field' => 'code', 'message' => $message]]);
+        }
+
+        $username = (string) $user->username;
+        $login = isset($this->grav['login']) ? $this->grav['login'] : null;
+        $limiter = is_object($login) && method_exists($login, 'getRateLimiter')
+            ? $login->getRateLimiter('twofa_attempts')
+            : null;
+
+        // Count the attempt before checking the code (Login 3.13.1+), so codes sent at the
+        // same moment can't all get past the limit; a right code clears the count again.
+        $counted = $limiter && method_exists($limiter, 'attempt');
+        if ($limiter && ($counted ? !$limiter->attempt($username) : $limiter->hasReachedLimit($username))) {
+            $seconds = method_exists($limiter, 'getRetryAfter')
+                ? (int) $limiter->getRetryAfter($username)
+                : (int) $limiter->getInterval() * 60;
+            $minutes = max(1, (int) ceil($seconds / 60));
+            throw new TooManyRequestsException(
+                sprintf('Too many wrong codes. Try again in %d minutes.', $minutes),
+                $minutes * 60,
+            );
+        }
+
+        if (!$this->verifyTwoFactorCode((string) $user->get('twofa_secret'), $code)) {
+            if (!$counted) {
+                $limiter?->registerRateLimitedAction($username);
+            }
+            $message = 'The code is not correct.';
+            throw new ValidationException($message, [['field' => 'code', 'message' => $message]]);
+        }
+
+        if ($limiter && method_exists($limiter, 'resetRateLimit')) {
+            $limiter->resetRateLimit($username);
+        }
+    }
+
+    /** Check a TOTP code against a secret with the Login plugin's 2FA helper. */
+    protected function verifyTwoFactorCode(string $secret, string $code): bool
+    {
+        if ($secret === '' || !class_exists(\Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth::class)) {
+            return false;
+        }
+
+        return (bool) (new \Grav\Plugin\Login\TwoFactorAuth\TwoFactorAuth())->verifyCode($secret, $code);
+    }
+
+    // ─── Passkeys ────────────────────────────────────────────────────────────
+
+    /**
+     * GET /users/{username}/passkeys
+     *
+     * The account's passkeys (names and dates, never keys). Self, or anyone
+     * who may read users.
+     */
+    public function passkeys(ServerRequestInterface $request): ResponseInterface
+    {
+        $username = $this->getRouteParam($request, 'username');
+        $this->requireApiKeyPermission($request, $username);
+        $user = $this->loadUserOrFail($username);
+        $passkeys = $this->passkeyService();
+
+        return ApiResponse::create([
+            'enabled' => $passkeys !== null,
+            'passkeys' => $passkeys !== null ? $passkeys->list($user) : [],
+            // What adding or removing your own passkey asks for. Only on your
+            // own account: someone else's sign-in setup is not theirs to know.
+            // 'unavailable': an account with neither can't change its passkeys.
+            'proof' => $this->getUser($request)->username !== $username ? null
+                : ($this->accountHasPassword($user) ? 'password' : ($this->hasActiveTwoFactor($user) ? 'code' : 'unavailable')),
+        ]);
+    }
+
+    /**
+     * POST /users/{username}/passkeys/options
+     *
+     * Start adding a passkey to your own account. Body: { current_password }
+     * (or { code } for an account without a password and with 2FA on).
+     * Returns { options, ticket } for navigator.credentials.create().
+     */
+    public function passkeyOptions(ServerRequestInterface $request): ResponseInterface
+    {
+        [$user, $passkeys] = $this->ownPasskeyAccount($request);
+        $login = $this->grav['login'];
+        $limiter = $login->getRateLimiter('passkey_options');
+        if ($limiter->hasReachedLimit($login->getIpKey(), 'ip')) {
+            throw new TooManyRequestsException('Too many passkey attempts. Try again in a few minutes.', max(60, (int) $limiter->getInterval() * 60));
+        }
+        $limiter->registerRateLimitedAction($login->getIpKey(), 'ip');
+        $this->assertPasskeyProof($request, $user, $this->getRequestBody($request));
+
+        return ApiResponse::create($passkeys->registrationOptions($user));
+    }
+
+    /**
+     * POST /users/{username}/passkeys
+     *
+     * Finish adding a passkey. Body: { ticket, credential }.
+     */
+    public function addPasskey(ServerRequestInterface $request): ResponseInterface
+    {
+        [$user, $passkeys] = $this->ownPasskeyAccount($request);
+        $body = $this->getRequestBody($request);
+        $this->requireFields($body, ['ticket', 'credential']);
+
+        try {
+            $passkey = $passkeys->finishRegistration($user, (string) $body['ticket'], is_array($body['credential']) ? $body['credential'] : []);
+        } catch (\Grav\Plugin\Login\Passkeys\PasskeyException $e) {
+            $message = (string) $this->grav['language']->translate($e->getMessage());
+            throw new ValidationException($message, [['field' => 'credential', 'message' => $message]]);
+        }
+
+        $this->fireEvent('onApiUserPasskeyAdded', ['user' => $user, 'passkey' => $passkey]);
+
+        return ApiResponse::create($passkey, 201);
+    }
+
+    /**
+     * PATCH /users/{username}/passkeys/{id}
+     *
+     * Rename one of your own passkeys. Body: { name }.
+     */
+    public function renamePasskey(ServerRequestInterface $request): ResponseInterface
+    {
+        [$user, $passkeys] = $this->ownPasskeyAccount($request);
+        $body = $this->getRequestBody($request);
+        $this->requireFields($body, ['name']);
+        $name = \Grav\Plugin\Login\Passkeys\Passkeys::cleanName((string) $body['name']);
+        if ($name === '') {
+            throw new ValidationException('Give the passkey a name.', [['field' => 'name', 'message' => 'Give the passkey a name.']]);
+        }
+        if (!$passkeys->rename($user, (string) $this->getRouteParam($request, 'id'), $name)) {
+            throw new NotFoundException('That passkey is not on this account.');
+        }
+
+        return ApiResponse::create(['id' => (string) $this->getRouteParam($request, 'id'), 'name' => $name]);
+    }
+
+    /**
+     * DELETE /users/{username}/passkeys/{id}
+     *
+     * Remove a passkey. Your own takes the same proof as adding one (body or
+     * query: current_password / code). Removing someone else's (a lost
+     * device) takes api.users.write and no proof, the same split as 2FA.
+     * Nobody can add a passkey to another account.
+     */
+    public function removePasskey(ServerRequestInterface $request): ResponseInterface
+    {
+        $username = $this->getRouteParam($request, 'username');
+        $currentUser = $this->getUser($request);
+        $isSelf = $currentUser->username === $username;
+        // @scope-cap-exempt: the cap is applied by the scopeAllows() conjunct on
+        // this same expression, so the super branch cannot be reached uncapped.
+        $isAdmin = $this->scopeAllows($request, 'api.users.write')
+            && ($this->isSuperAdmin($currentUser) || $this->hasPermission($currentUser, 'api.users.write'));
+        if (!$isSelf && !$isAdmin) {
+            throw new ForbiddenException('You do not have permission to remove passkeys from this user.');
+        }
+        if ($isSelf && !$isAdmin) {
+            $this->requirePermission($request, 'api.access');
+        }
+
+        $passkeys = $this->passkeyService() ?? throw new ForbiddenException('Passkeys are not available on this site.');
+        $user = $this->loadUserOrFail($username);
+        $this->requireNotSuperTarget($request, $user);
+
+        if ($isSelf) {
+            $this->assertPasskeyProof($request, $user, $this->getRequestBody($request) + $request->getQueryParams());
+        }
+
+        $name = $passkeys->remove($user, (string) $this->getRouteParam($request, 'id'));
+        if ($name === null) {
+            throw new NotFoundException('That passkey is not on this account.');
+        }
+
+        $this->fireEvent('onApiUserPasskeyRemoved', ['user' => $user, 'name' => $name, 'by' => $currentUser->username]);
+
+        return ApiResponse::noContent();
+    }
+
+    /** @return array{0: UserInterface, 1: \Grav\Plugin\Login\Passkeys\Passkeys} */
+    private function ownPasskeyAccount(ServerRequestInterface $request): array
+    {
+        $username = $this->getRouteParam($request, 'username');
+        // Ownership first, so a caller can't probe which accounts exist.
+        if ($this->getUser($request)->username !== $username) {
+            throw new ForbiddenException('Only the account owner can add or rename passkeys.');
+        }
+        $this->requirePermission($request, 'api.access');
+        $passkeys = $this->passkeyService() ?? throw new ForbiddenException('Passkeys are not available on this site.');
+
+        return [$this->loadUserOrFail($username), $passkeys];
+    }
+
+    /**
+     * Proof for changing your own passkeys: the current password, or for an
+     * account without one the current 2FA code when 2FA is on. An account with
+     * neither (made by a sign-in service) can't change its passkeys: a token
+     * alone must not add a way in that outlives it.
+     */
+    private function assertPasskeyProof(ServerRequestInterface $request, UserInterface $user, array $body): void
+    {
+        if ($this->accountHasPassword($user)) {
+            $this->assertCurrentPassword($request, $user, $body['current_password'] ?? null, 'Enter your current password to change your passkeys.');
+        } elseif ($this->hasActiveTwoFactor($user)) {
+            $this->assertCurrentTwoFactorCode($user, $body['code'] ?? null);
+        } else {
+            throw new ForbiddenException('Set a password or 2FA on your account first. Passkeys can\'t be added or removed with a signed-in session alone.');
+        }
+    }
+
+    private function passkeyService(): ?\Grav\Plugin\Login\Passkeys\Passkeys
+    {
+        $login = $this->grav['login'] ?? null;
+
+        return is_object($login) && method_exists($login, 'passkeys') ? $login->passkeys() : null;
     }
 
     public function apiKeys(ServerRequestInterface $request): ResponseInterface
@@ -1942,13 +2354,64 @@ class UsersController extends AbstractApiController
             return true;
         }
 
-        foreach ((array) $target->get('groups', []) as $group) {
-            if (is_string($group) && $this->accessGrantsSuper($this->config->get("groups.{$group}.access"))) {
-                return true;
+        $groups = array_filter((array) $target->get('groups', []), 'is_string');
+        if ($groups === []) {
+            return false;
+        }
+
+        foreach ($this->groupListsOfEveryEnvironment() as $list) {
+            foreach ($groups as $group) {
+                if ($this->accessGrantsSuper($list[$group]['access'] ?? null)) {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    /**
+     * The groups of this request's configuration, plus the groups.yaml of every
+     * environment folder. The configuration only has the groups of the
+     * environment this request's Host selects, and an account must count as
+     * super if any environment makes it one. The environment list needs
+     * Setup::getEnvironmentPaths() (Grav 2.2.35+); older cores read the
+     * request's configuration only.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function groupListsOfEveryEnvironment(): array
+    {
+        $lists = [(array) $this->config->get('groups', [])];
+
+        $setup = isset($this->grav['setup']) ? $this->grav['setup'] : null;
+        if (is_object($setup) && method_exists($setup, 'getEnvironmentPaths')) {
+            foreach ((array) $setup->getEnvironmentPaths() as $path) {
+                $file = rtrim((string) $path, '/\\') . '/config/groups.yaml';
+                if (!is_file($file)) {
+                    continue;
+                }
+                try {
+                    $groups = Yaml::parse((string) file_get_contents($file));
+                } catch (\Throwable) {
+                    continue;
+                }
+                if (is_array($groups)) {
+                    $lists[] = $groups;
+                }
+            }
+        }
+
+        return $lists;
+    }
+
+    private function validateEmailType(array $body): void
+    {
+        if (array_key_exists('email', $body) && !is_string($body['email'])) {
+            throw new ValidationException('The email must be a string.', [
+                ['field' => 'email', 'message' => 'The email must be a string.'],
+            ]);
+        }
     }
 
     /**
@@ -1968,6 +2431,8 @@ class UsersController extends AbstractApiController
             return false;
         }
 
+        $this->assertAccessKeys($access);
+
         foreach (['admin', 'api'] as $scope) {
             if (isset($access[$scope]) && !is_array($access[$scope]) && Utils::isPositive($access[$scope])) {
                 return true;
@@ -1979,6 +2444,18 @@ class UsersController extends AbstractApiController
         }
 
         return false;
+    }
+
+    private function assertAccessKeys(array $access): void
+    {
+        if (array_key_exists('<<', $access)) {
+            throw new ValidationException("'<<' cannot be used as an access key.");
+        }
+        foreach ($access as $value) {
+            if (is_array($value)) {
+                $this->assertAccessKeys($value);
+            }
+        }
     }
 
     private function loadUserOrFail(?string $username): UserInterface
@@ -2000,6 +2477,8 @@ class UsersController extends AbstractApiController
 
     private function serializeUser(UserInterface $user): array
     {
+        $this->hashPlainPassword($user);
+
         // Built-in keys win: the sweep never yields a reserved name, but the
         // union order keeps that guaranteed rather than incidental.
         return $this->getSerializer()->serialize($user) + $this->customAccountFieldValues($user);

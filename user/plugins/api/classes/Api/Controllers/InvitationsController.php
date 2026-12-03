@@ -104,6 +104,8 @@ class InvitationsController extends AbstractApiController
         $access = is_array($body['access'] ?? null) ? $body['access'] : [];
         if (!$this->isSuperWithinScope($request)) {
             $access = $this->stripSuperFlags($access);
+            // Nor any other permission the inviter doesn't hold themselves.
+            $this->assertCanGrantAccess($request, $access);
         }
 
         // `groups` is super-admin-only, exactly like `access` above and like
@@ -285,7 +287,7 @@ class InvitationsController extends AbstractApiController
 
         // Username format — identical rules to UsersController::create.
         $length = mb_strlen($username);
-        if ($length < 3 || $length > 64 || !DataUser::isValidUsername($username)) {
+        if ($length < 3 || $length > 64 || str_contains($username, "\0") || !DataUser::isValidUsername($username)) {
             throw new ValidationException(
                 'Invalid username format.',
                 [['field' => 'username', 'message' => 'Username must be 3-64 characters, cannot start with a period or contain "..", and cannot contain \\ / ? * : ; { } or a line break.']],
@@ -300,6 +302,16 @@ class InvitationsController extends AbstractApiController
 
         if ($accounts->load($username)->exists()) {
             throw new ConflictException("User '{$username}' already exists.");
+        }
+
+        // Claim the invite before the account exists. take() removes it under
+        // the store's lock, so of several requests racing on one token only
+        // one gets the record back and creates an account; the rest are
+        // refused here. A save that fails after this point leaves the invite
+        // used up, and the admin sends a new one.
+        $record = $store->take($token);
+        if ($record === null) {
+            throw new NotFoundException('This invitation is invalid or has already been accepted.');
         }
 
         $user = $accounts->load($username);
@@ -331,8 +343,6 @@ class InvitationsController extends AbstractApiController
         $user->save();
         $this->fireEvent('onApiUserCreated', ['user' => $user]);
         $this->fireEvent('onApiInvitationAccepted', ['user' => $user, 'invitation' => $record]);
-
-        $store->remove($token);
 
         // Auto-login the new user through the same gate a password login runs,
         // so an invite whose access grants no API or admin login creates the

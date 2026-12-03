@@ -14,6 +14,17 @@ auth:
   session_enabled: true
 
 login:
+  # Whether the admin login screen shows the username and password form
+  # (GET /auth/sso/providers reports it as show_password_form). A plugin answering
+  # onApiLoginProviders can turn it off for the request, e.g. Login OAuth2 with
+  # "Enforce OAuth2". Reported as on anyway while no provider is offered, so the
+  # login screen always has a way in.
+  #
+  # If single sign-on stops working, set `show_password_form` back to true in
+  # user/config/plugins/api.yaml and run `bin/grav clear`. If a plugin turns it
+  # off, undo that in the plugin's own settings.
+  show_password_form: true
+
   # Challenge shown in front of the unauthenticated auth endpoints. Off by
   # default; the admin login is already rate-limited by the Login plugin and
   # supports per-account 2FA, so this is defense in depth rather than the first
@@ -92,18 +103,35 @@ rate_limit:
 demo:
   # Demo mode is activated per-account via the `access.api.demo` flag, not by a
   # global switch — a demo account browses everything (typically also granted
-  # access.api.super) but all writes are blocked except the resources listed
-  # below, and operational/secret data is redacted on read. These settings only
-  # tune the writable allowlist and the reset engine; they do nothing until an
-  # account is flagged and a baseline has been captured.
+  # access.api.super) but every change it tries is refused except what is
+  # granted below, and operational/secret data is redacted on read. These
+  # settings do nothing until an account is flagged.
   #
-  # Permissions a demo account may still write. Leave EMPTY ([]) for a fully
-  # read-only demo; use just [api.pages.write] to allow page editing without
-  # media uploads. A small hard denylist (config, users, gpm, system, backups,
-  # webhooks, and demo itself) is always blocked regardless of what's listed here.
-  writable:
-    - api.pages.write
-    - api.media.write
+  # What a demo account may change. Empty is a read-only demo. Each shorthand
+  # stands for its three finer grants, so list those instead to allow part:
+  #   api.pages.write  = api.pages.create, api.pages.update, api.pages.delete
+  #   api.media.write  = api.media.upload, api.media.update, api.media.delete
+  #   api.config.write = api.config.site, api.config.plugins, api.config.themes
+  # e.g. [api.pages.create, api.pages.update, api.media.upload] lets visitors
+  # write and edit pages and add images, but never delete anything. Users,
+  # groups, packages, system tools, backups, webhooks and the system, security,
+  # media, scheduler and backups settings are always refused, as are the
+  # settings of the API, Admin, Login and Email plugins.
+  writable: []
+  # Other routes a demo account may write to, below the API prefix: `METHOD
+  # /path` or `/path`, `*` matching anything. For a plugin's own routes, e.g.
+  # 'POST /courses/*/progress'. Cannot open the locked routes above.
+  allow_routes: []
+  # Render raw HTML in pages a demo account saves as text, so a visitor cannot
+  # put scripts or hidden links on the public site. A demo account can never
+  # save a page that runs Twig, whatever this is set to.
+  escape_html: true
+  # Also restore user/plugins and user/themes on every reset. Symlinked plugins
+  # and themes are left as they are.
+  include_code: false
+  # More user:// folders to restore on every reset, e.g. user://data for what
+  # visitors do on the site itself, or user://accounts for sign-ups.
+  extra_roots: []
   # Minutes between automatic resets of the demo content back to the captured
   # baseline. Only takes effect once a baseline exists.
   reset_interval: 30
@@ -140,10 +168,27 @@ media_metadata:
   # and site media manager). Each entry's `key` is the exact key written to the
   # `<filename>.meta.yaml` sidecar next to the media file. Order is preserved in
   # the editor. `type` is `text` (single line), `textarea` (multi-line),
-  # `tags` (a list of values, stored as a YAML sequence), or `select` (one of
+  # `tags` (a list of values, stored as a YAML sequence), `pages` (a list of
+  # page routes picked from the site's pages, also stored as a YAML sequence,
+  # e.g. `pages: ['/services', '/about-us']`; filter with
+  # `?filter=pages:/services`), `select` (one of
   # the entries in `options`, a map of stored value to display label, e.g.
   # `options: { generated: 'AI generated', none: 'No AI' }`; a select without
-  # options is ignored).
+  # options is ignored), `number` (stored as a YAML number, with optional `min`
+  # and `max` bounds), `date` (`YYYY-MM-DD`, stored quoted so it stays a string)
+  # or `boolean` (stored as `true`; clearing it removes the key, since a stored
+  # 'false' string is truthy in Twig).
+  #
+  # `required: true` means a save cannot empty the field. A request that leaves
+  # the key out altogether still leaves the stored value alone, and clearing all
+  # metadata ignores `required`.
+  #
+  # The five fields below are built in. Listing your own fields adds to them:
+  # the editor shows your list in its order, then any built-in field you left
+  # out. An entry with a built-in key replaces that field (its label, type or
+  # position), and `remove: true` takes it out of the editor, e.g.
+  # `- { key: tags, remove: true }`. Removing a field never deletes values
+  # already stored in sidecars.
   #
   # Any keys NOT listed here — EXIF data, width/height, the `upload` block core
   # writes, image-action keys like `resize`/`quality` — are left untouched when
@@ -174,15 +219,20 @@ popularity:
   # Visitor IPs or CIDR ranges to exclude from tracking, e.g.
   # '203.0.113.7' or '203.0.113.0/24' (IPv4 and IPv6 both supported).
   exclude_ips: []
-  # Skip command-line and library HTTP clients (curl, wget, Go-http-client,
-  # python-requests, ...) that report themselves as browsers rather than bots.
+  # Skip clients no person is behind: command-line and library HTTP clients
+  # (curl, python-requests, ...), link-preview fetchers (facebookexternalhit,
+  # ...), AI fetchers (ChatGPT-User, ClaudeBot, ...) and uptime monitors.
+  # Many report themselves as browsers rather than bots.
   exclude_non_browsers: true
   # Extra User-Agent fragments to exclude, matched anywhere in the header and
   # ignoring case, e.g. 'uptimerobot' or 'my-scanner'.
   exclude_agents: []
+  # How much history to keep: days of daily counts and months of monthly
+  # totals. The dashboard chart offers up to 90 days and 12 months, and
+  # compares each against the period before it, so it needs twice that.
   history:
-    daily: 30
-    monthly: 12
+    daily: 365
+    monthly: 24
   ignore:
     - '/test*'
     - '/modular'

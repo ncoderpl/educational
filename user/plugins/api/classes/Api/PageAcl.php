@@ -44,8 +44,10 @@ final class PageAcl
     public const ACTIONS = ['create', 'read', 'update', 'delete', 'publish', 'list'];
 
     /**
-     * Letter shorthand accepted in a rule string, e.g. `'cru-d'`. Same map
-     * PageAuthorsTrait uses, so a site's existing frontmatter reads identically.
+     * Letter shorthand accepted in a rule string, e.g. `'crm-d'`. The core
+     * letters match PageAuthorsTrait's map, so a site's existing frontmatter
+     * reads identically; `m` adds media management (see {@see authorizeMedia()})
+     * and is evaluated by the API only — core never asks for that action.
      */
     private const RULES = [
         'c' => 'create',
@@ -54,6 +56,7 @@ final class PageAcl
         'd' => 'delete',
         'p' => 'publish',
         'l' => 'list',
+        'm' => 'media',
     ];
 
     /** Parent-walk guard, in case a storage backend ever hands back a cycle. */
@@ -69,12 +72,44 @@ final class PageAcl
      */
     public function authorize(PageInterface $page, UserInterface $user, string $action): ?bool
     {
-        $userGroups = $this->userGroups($user);
+        return $this->resolve($page, $user, $action);
+    }
 
+    /**
+     * Resolve whether the user may manage the page's media, allowing for the
+     * `media` action (letter `m`) without breaking the rules a site already
+     * has (getgrav/grav-plugin-api#77).
+     *
+     * Media is a subset of page editing for every existing rule, so each group
+     * answers `media` with its own `media` key when it has one, and otherwise
+     * with that group's `update` rule. That keeps the verdict local to the
+     * block that wrote it: a child page's `-u` still beats a parent's
+     * `media: true`, and `media: false` next to `update: true` can withhold
+     * media from a group that may edit the page.
+     *
+     * @return bool|null true = allowed, false = denied, null = no rule applies
+     */
+    public function authorizeMedia(PageInterface $page, UserInterface $user): ?bool
+    {
+        return $this->resolve($page, $user, 'media', 'update');
+    }
+
+    /**
+     * Walk a page and its ancestors applying one action, optionally falling
+     * back to another action inside each group's own block.
+     *
+     * @return bool|null
+     */
+    private function resolve(
+        PageInterface $page,
+        UserInterface $user,
+        string $action,
+        ?string $fallbackAction = null,
+    ): ?bool {
         // Authorship is a property of the page being acted on, not of whichever
         // ancestor happens to carry the rule — same as core, where isAuthor is
         // computed once and passed down the parent chain.
-        $isAuthor = $this->isAuthor($this->permissionsOf($page), $user);
+        $isAuthor = $this->isAuthorOf($this->permissionsOf($page), $user);
 
         $current = $page;
         $depth = 0;
@@ -82,14 +117,12 @@ final class PageAcl
         while ($current !== null && $depth < self::MAX_DEPTH) {
             $permissions = $this->permissionsOf($current);
 
-            $verdict = $this->verdict($permissions, $userGroups, $isAuthor, $action);
+            $verdict = $this->blockVerdict($permissions, $user, $isAuthor, $action, $fallbackAction);
             if ($verdict !== null) {
                 return $verdict;
             }
 
-            // `inherit: false` stops the walk at this page.
-            if (array_key_exists('inherit', $permissions)
-                && !filter_var($permissions['inherit'], FILTER_VALIDATE_BOOLEAN)) {
+            if (self::stopsInheritance($permissions)) {
                 return null;
             }
 
@@ -109,20 +142,94 @@ final class PageAcl
      */
     public function capabilities(PageInterface $page, UserInterface $user, array $base): array
     {
+        return self::combine(fn (string $action): ?bool => $this->authorize($page, $user, $action), $base);
+    }
+
+    /**
+     * Turn per-action verdicts into a full capability map: each action takes
+     * the page's verdict, or the account-wide fallback where there is none.
+     *
+     * Publishing edits the page's frontmatter, so a page that denies editing
+     * denies publishing too unless it says otherwise. Sites rarely write an
+     * explicit publish rule — `crud` has no `p` — and without this fallback a
+     * page marked `-u` would still advertise a working publish toggle.
+     *
+     * @param callable(string): ?bool $authorize verdict for one action
+     * @param array<string, bool> $base account-level fallback, keyed by action
+     * @return array<string, bool>
+     */
+    public static function combine(callable $authorize, array $base): array
+    {
+        $verdicts = [];
         $result = [];
         foreach (self::ACTIONS as $action) {
-            $result[$action] = $this->authorize($page, $user, $action) ?? ($base[$action] ?? false);
+            $verdicts[$action] = $authorize($action);
+            $result[$action] = $verdicts[$action] ?? ($base[$action] ?? false);
         }
 
-        // Publishing edits the page's frontmatter, so a page that denies editing
-        // denies publishing too unless it says otherwise. Sites rarely write an
-        // explicit publish rule — `crud` has no `p` — and without this fallback
-        // a page marked `-u` would still advertise a working publish toggle.
-        $result['publish'] = $this->authorize($page, $user, 'publish')
-            ?? $this->authorize($page, $user, 'update')
-            ?? ($base['publish'] ?? false);
+        $result['publish'] = $verdicts['publish'] ?? $verdicts['update'] ?? ($base['publish'] ?? false);
 
         return $result;
+    }
+
+    /**
+     * A page's own `permissions` block, as the rules above read it. Used to
+     * index every page's rules once (see PageAclIndex).
+     *
+     * @return array<string, mixed>
+     */
+    public function rulesOf(PageInterface $page): array
+    {
+        return $this->permissionsOf($page);
+    }
+
+    /**
+     * rulesOf(), but read from the page's file on disk instead of from the
+     * page object, which can still hold the header it was loaded with when the
+     * page has just been saved. For bringing an index up to date after a write.
+     *
+     * @return array<string, mixed>
+     */
+    public function rulesFromDisk(PageInterface $page): array
+    {
+        $header = $page->root()
+            ? FrontmatterReader::parse(rtrim((string) $page->path(), '/') . '/root.md')
+            : FrontmatterReader::forPage($page);
+        $permissions = $header['permissions'] ?? null;
+
+        return is_array($permissions) ? $permissions : [];
+    }
+
+    /**
+     * Whether a `permissions` block ends the walk up to the parent: a page that
+     * sets `inherit: false` and has no verdict of its own has no opinion.
+     *
+     * @param array<string, mixed> $permissions
+     */
+    public static function stopsInheritance(array $permissions): bool
+    {
+        return array_key_exists('inherit', $permissions)
+            && !filter_var($permissions['inherit'], FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * Apply one page's `permissions` block to an action for this user.
+     *
+     * @param array<string, mixed> $permissions
+     * @param bool $isAuthor whether the user is an author of the page being acted on
+     */
+    public function blockVerdict(
+        array $permissions,
+        UserInterface $user,
+        bool $isAuthor,
+        string $action,
+        ?string $fallbackAction = null,
+    ): ?bool {
+        if (empty($permissions['groups'])) {
+            return null;
+        }
+
+        return $this->verdict($permissions, $this->userGroups($user), $isAuthor, $action, $fallbackAction);
     }
 
     /**
@@ -140,8 +247,7 @@ final class PageAcl
             if (!empty($permissions['groups'])) {
                 return true;
             }
-            if (array_key_exists('inherit', $permissions)
-                && !filter_var($permissions['inherit'], FILTER_VALIDATE_BOOLEAN)) {
+            if (self::stopsInheritance($permissions)) {
                 return false;
             }
             $current = $current->parent();
@@ -157,8 +263,13 @@ final class PageAcl
      * @param array<string, mixed> $permissions
      * @param list<string> $userGroups
      */
-    private function verdict(array $permissions, array $userGroups, bool $isAuthor, string $action): ?bool
-    {
+    private function verdict(
+        array $permissions,
+        array $userGroups,
+        bool $isAuthor,
+        string $action,
+        ?string $fallbackAction = null,
+    ): ?bool {
         $groups = $permissions['groups'] ?? null;
         if (!is_array($groups) || $groups === []) {
             return null;
@@ -180,7 +291,10 @@ final class PageAcl
                 continue;
             }
 
-            $auth = $this->ruleVerdict($rules, $action);
+            // A group that says nothing about the action may still have an
+            // opinion through the action it implies (media -> update).
+            $auth = $this->ruleVerdict($rules, $action)
+                ?? ($fallbackAction !== null ? $this->ruleVerdict($rules, $fallbackAction) : null);
 
             if ($auth === false) {
                 // A deny is final — it beats a grant from any other group.
@@ -253,9 +367,11 @@ final class PageAcl
     }
 
     /**
+     * Whether the user is listed in a page's own `permissions.authors`.
+     *
      * @param array<string, mixed> $permissions
      */
-    private function isAuthor(array $permissions, UserInterface $user): bool
+    public function isAuthorOf(array $permissions, UserInterface $user): bool
     {
         $authors = $permissions['authors'] ?? null;
         if (!is_array($authors) || $authors === []) {

@@ -15,6 +15,7 @@ use Grav\Plugin\Api\Popularity\PopularityTracker;
 use Grav\Plugin\Api\Controllers\AuditController;
 use Grav\Plugin\Api\Controllers\AuthController;
 use Grav\Plugin\Api\Controllers\BootController;
+use Grav\Plugin\Api\Controllers\DashboardBatchController;
 use Grav\Plugin\Api\Controllers\CaptchaController;
 use Grav\Plugin\Api\Controllers\BlueprintController;
 use Grav\Plugin\Api\Controllers\BlueprintFilesController;
@@ -48,6 +49,7 @@ use Grav\Plugin\Api\Controllers\WebhookController;
 use Grav\Plugin\Api\Controllers\DemoController;
 use Grav\Plugin\Api\Demo\DemoManager;
 use Grav\Plugin\Api\Exceptions\ApiException;
+use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Middleware\AuthMiddleware;
 use Grav\Plugin\Api\Middleware\CorsMiddleware;
 use Grav\Plugin\Api\Middleware\DemoModeMiddleware;
@@ -185,6 +187,10 @@ class ApiRouter extends ProcessorBase
                 $apiBase . '/auth/',
                 $apiBase . '/translations/',
                 $apiBase . '/thumbnails/',
+                // Admin-next web component modules, imported by Admin2 as
+                // same-origin scripts (see GpmController::moduleScript). Reads
+                // only; the same files are public on disk.
+                'GET ' . $apiBase . '/admin-next/modules/',
             ];
             $publicExact = [
                 $apiBase . '/ping',
@@ -313,7 +319,19 @@ class ApiRouter extends ProcessorBase
             // dispatch so it uniformly catches core AND plugin-registered routes,
             // and before any controller executes. No-op for non-demo users.
             if ($user) {
-                (new DemoModeMiddleware())->check($user, $request->getMethod(), $apiRoutePath, $isPublic);
+                $demoGrant = (new DemoModeMiddleware(
+                    (array) $this->config->get('plugins.api.demo.writable', []),
+                    (array) $this->config->get('plugins.api.demo.allow_routes', []),
+                ))->check(
+                    $user,
+                    $request->getMethod(),
+                    $apiRoutePath,
+                    $isPublic,
+                    self::explicitPageRoute($request->getMethod(), $apiRoutePath, $request->getQueryParams()) !== null,
+                );
+                if ($demoGrant !== null) {
+                    $request = $request->withAttribute(DemoModeMiddleware::ATTRIBUTE, $demoGrant);
+                }
             }
 
             // Opportunistically reset stale demo content back to the baseline.
@@ -329,6 +347,7 @@ class ApiRouter extends ProcessorBase
 
             // Dispatch the route
             $response = $this->dispatch($request, $apiRoutePath);
+            self::dropSessionPragma($response);
 
             // Add rate limit headers to successful responses
             $response = $this->addRateLimitHeaders($response, $rateLimitResult);
@@ -355,16 +374,22 @@ class ApiRouter extends ProcessorBase
             // CORS headers on error responses so browsers don't block them
             $response = (new CorsMiddleware($this->config))->addHeaders($request, $response);
         } catch (Throwable $e) {
-            $this->container['log']->error('API unhandled exception: ' . $e->getMessage(), [
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-                'trace' => $e->getTraceAsString(),
-            ]);
-            $response = ErrorResponse::create(
-                500,
-                'Internal Server Error',
-                $this->config->get('system.debugger.enabled') ? $e->getMessage() : 'An unexpected error occurred.'
-            );
+            if ($e instanceof \RuntimeException && $e->getMessage() === "Encoding YAML failed: '<<' cannot be used as a key") {
+                $response = ErrorResponse::create(422, 'Unprocessable Entity', "'<<' cannot be used as a YAML key.");
+            } elseif ($e instanceof \RuntimeException && $e->getCode() === 409) {
+                $response = ErrorResponse::create(409, 'Conflict', 'The saved record has changed. Reload it before saving again.');
+            } else {
+                $this->container['log']->error('API unhandled exception: ' . $e->getMessage(), [
+                    'file' => $e->getFile(),
+                    'line' => $e->getLine(),
+                    'trace' => $e->getTraceAsString(),
+                ]);
+                $response = ErrorResponse::create(
+                    500,
+                    'Internal Server Error',
+                    $this->config->get('system.debugger.enabled') ? $e->getMessage() : 'An unexpected error occurred.'
+                );
+            }
             // CORS headers on error responses so browsers don't block them
             $response = (new CorsMiddleware($this->config))->addHeaders($request, $response);
         }
@@ -554,13 +579,78 @@ class ApiRouter extends ProcessorBase
         return (bool) preg_match('#^/auth/sso/[^/]+/(start|callback)$#', $routePath);
     }
 
+    /** The routes for a page itself, by method. */
+    private const PAGE_ITSELF = [
+        'GET' => [PagesController::class, 'show'],
+        'PATCH' => [PagesController::class, 'update'],
+        'DELETE' => [PagesController::class, 'delete'],
+    ];
+
+    /**
+     * The page route a request names as a page in its own right, or null.
+     *
+     * `{route:.+}` can't tell a page from a sub-resource of its parent, so a
+     * page whose route ends like one (`/ref/languages`, `/blog/media`,
+     * `/blog/media/press`) matched `GET /pages/ref` + `/languages` instead of
+     * itself and could not be opened, saved or deleted (admin2#213). With
+     * `?resource=page` a GET, PATCH or DELETE takes the whole path as the page.
+     * Without it the routes match exactly as before, so a parent's sub-resources
+     * stay where they are.
+     *
+     * @param array<string, mixed> $query
+     */
+    public static function explicitPageRoute(string $method, string $routePath, array $query): ?string
+    {
+        if (($query['resource'] ?? null) !== 'page' || !isset(self::PAGE_ITSELF[strtoupper($method)])) {
+            return null;
+        }
+        if (!str_starts_with($routePath, '/pages/')) {
+            return null;
+        }
+        $route = substr($routePath, strlen('/pages/'));
+
+        return $route === '' ? null : $route;
+    }
+
+    /**
+     * Starting the session sends `Pragma: no-cache` (PHP's nocache cache
+     * limiter), and Chrome treats that as `Cache-Control: no-cache` even when
+     * the response says otherwise, so a response meant to be cached (plugin
+     * modules for a year, media thumbnails for ten minutes) was revalidated on
+     * every page load. Drop it when the response sets a lifetime of its own.
+     */
+    public static function dropSessionPragma(ResponseInterface $response): void
+    {
+        if (headers_sent() || !self::cacheableFor($response->getHeaderLine('Cache-Control'))) {
+            return;
+        }
+        header_remove('Pragma');
+    }
+
+    /**
+     * Whether a Cache-Control value lets the browser keep the response for a
+     * while (a max-age above zero, and no no-cache or no-store).
+     */
+    public static function cacheableFor(string $cacheControl): bool
+    {
+        $value = strtolower($cacheControl);
+        if ($value === '' || preg_match('/\bno-(cache|store)\b/', $value)) {
+            return false;
+        }
+
+        return (bool) preg_match('/\bmax-age\s*=\s*"?[1-9]/', $value);
+    }
+
     protected function dispatch(ServerRequestInterface $request, string $routePath): ResponseInterface
     {
         $this->startPhase('route', 'API: Routing');
         $dispatcher = $this->createDispatcher();
 
         $method = $request->getMethod();
-        $routeInfo = $dispatcher->dispatch($method, $routePath);
+        $pageRoute = self::explicitPageRoute($method, $routePath, $request->getQueryParams());
+        $routeInfo = $pageRoute !== null
+            ? [Dispatcher::FOUND, self::PAGE_ITSELF[strtoupper($method)], ['route' => $pageRoute]]
+            : $dispatcher->dispatch($method, $routePath);
         $this->stopPhase('route');
 
         return match ($routeInfo[0]) {
@@ -589,6 +679,12 @@ class ApiRouter extends ProcessorBase
             static fn($v) => is_string($v) ? rawurldecode($v) : $v,
             $vars
         );
+
+        foreach ($vars as $value) {
+            if (is_string($value) && str_contains($value, "\0")) {
+                throw new ValidationException('Invalid route parameter.');
+            }
+        }
 
         $request = $request->withAttribute('route_params', $vars);
 
@@ -704,6 +800,9 @@ class ApiRouter extends ProcessorBase
         // Auth (no auth required for these)
         $r->addRoute('POST', '/auth/token', [AuthController::class, 'token']);
         $r->addRoute('POST', '/auth/2fa/verify', [AuthController::class, 'verify2fa']);
+        $r->addRoute('GET',  '/auth/passkey', [AuthController::class, 'passkeyStatus']);
+        $r->addRoute('POST', '/auth/passkey/options', [AuthController::class, 'passkeyOptions']);
+        $r->addRoute('POST', '/auth/passkey', [AuthController::class, 'passkey']);
         $r->addRoute('POST', '/auth/refresh', [AuthController::class, 'refresh']);
         $r->addRoute('POST', '/auth/revoke', [AuthController::class, 'revoke']);
         $r->addRoute('POST', '/auth/forgot-password', [AuthController::class, 'forgotPassword']);
@@ -758,6 +857,10 @@ class ApiRouter extends ProcessorBase
         $r->addRoute('GET', '/pages/{route:.+}/media/{filename}/meta', [MediaController::class, 'getPageMediaMeta']);
         $r->addRoute('PATCH', '/pages/{route:.+}/media/{filename}/meta', [MediaController::class, 'savePageMediaMeta']);
         $r->addRoute('DELETE', '/pages/{route:.+}/media/{filename}/meta', [MediaController::class, 'deletePageMediaMeta']);
+        // Batch metadata for page media, the counterpart of `/media/batch/meta`
+        // below. It only answers POST, so it cannot be shadowed by (or shadow)
+        // the per-file routes above.
+        $r->addRoute('POST', '/pages/{route:.+}/media/batch/meta', [MediaController::class, 'batchPageMediaMeta']);
         $r->addRoute('POST', '/pages/{route:.+}/move', [PagesController::class, 'move']);
         $r->addRoute('POST', '/pages/{route:.+}/copy', [PagesController::class, 'copy']);
         $r->addRoute('GET', '/pages/{route:.+}', [PagesController::class, 'show']);
@@ -830,6 +933,11 @@ class ApiRouter extends ProcessorBase
         $r->addRoute('POST', '/users/{username}/2fa', [UsersController::class, 'generate2fa']);
         $r->addRoute('POST', '/users/{username}/2fa/enable', [UsersController::class, 'enable2fa']);
         $r->addRoute('POST', '/users/{username}/2fa/disable', [UsersController::class, 'disable2fa']);
+        $r->addRoute('GET', '/users/{username}/passkeys', [UsersController::class, 'passkeys']);
+        $r->addRoute('POST', '/users/{username}/passkeys/options', [UsersController::class, 'passkeyOptions']);
+        $r->addRoute('POST', '/users/{username}/passkeys', [UsersController::class, 'addPasskey']);
+        $r->addRoute('PATCH', '/users/{username}/passkeys/{id}', [UsersController::class, 'renamePasskey']);
+        $r->addRoute('DELETE', '/users/{username}/passkeys/{id}', [UsersController::class, 'removePasskey']);
         $r->addRoute('DELETE', '/users/{username}/email-change', [UsersController::class, 'cancelEmailChange']);
         $r->addRoute('POST', '/users/{username}/email-change/resend', [UsersController::class, 'resendEmailChange']);
         $r->addRoute('GET', '/users/{username}/api-keys', [UsersController::class, 'apiKeys']);
@@ -897,15 +1005,25 @@ class ApiRouter extends ProcessorBase
         $r->addRoute('PATCH', '/dashboard/site-layout', [DashboardWidgetController::class, 'saveSiteLayout']);
 
         // Admin-next boot: preferences, me, menubar, sidebar, floating widgets,
-        // context panels, custom fields, languages and the translations
-        // checksum in one request.
+        // context panels, custom fields, languages, environments, stats and
+        // the translations checksum in one request.
         $r->addRoute('GET', '/admin-next/boot', [BootController::class, 'show']);
+
+        // Admin-next dashboard: its nine requests in one.
+        $r->addRoute('GET', '/admin-next/dashboard', [DashboardBatchController::class, 'show']);
+
+        // Plugin and theme web components as same-origin ES modules, with the
+        // element tag line put in front (public; see $publicPrefixes above).
+        $r->addRoute('GET', '/admin-next/modules/plugins/{slug}/{type:page|widget|panel}', [GpmController::class, 'moduleScript']);
+        $r->addRoute('GET', '/admin-next/modules/plugins/{slug}/{type:modal|report|field}/{name}', [GpmController::class, 'moduleScript']);
+        $r->addRoute('GET', '/admin-next/modules/themes/{slug}/{type:field}/{name}', [GpmController::class, 'moduleScript']);
 
         // Admin-next UI preferences (site defaults + per-user overrides + branding)
         $r->addRoute('GET', '/admin-next/preferences', [PreferencesController::class, 'show']);
         $r->addRoute('PATCH', '/admin-next/preferences/user', [PreferencesController::class, 'saveUser']);
         $r->addRoute('DELETE', '/admin-next/preferences/user', [PreferencesController::class, 'resetUser']);
         $r->addRoute('PATCH', '/admin-next/preferences/site', [PreferencesController::class, 'saveSite']);
+        $r->addRoute('DELETE', '/admin-next/preferences/site', [PreferencesController::class, 'resetSite']);
         $r->addRoute('PATCH', '/admin-next/branding', [PreferencesController::class, 'saveBranding']);
         $r->addRoute('POST', '/admin-next/branding/logo', [PreferencesController::class, 'uploadLogo']);
         $r->addRoute('DELETE', '/admin-next/branding/logo', [PreferencesController::class, 'deleteLogo']);
@@ -920,6 +1038,7 @@ class ApiRouter extends ProcessorBase
         $r->addRoute('GET', '/systeminfo', [SchedulerController::class, 'systemInfo']);
         $r->addRoute('GET', '/reports', [ReportsController::class, 'index']);
         $r->addRoute('POST', '/reports/twig-content/allowlist', [ReportsController::class, 'allowlistAdd']);
+        $r->addRoute('POST', '/reports/twig-content/trusted-partial', [ReportsController::class, 'trustedPartialAdd']);
         $r->addRoute('DELETE', '/reports/twig-content/events', [ReportsController::class, 'clearTwigEvents']);
         $r->addRoute('GET', '/reports/twig-content/page', [ReportsController::class, 'twigContentPageStatus']);
         $r->addRoute('GET', '/reports/twig-content/scan', [ReportsController::class, 'twigContentScan']);

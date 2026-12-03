@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Grav\Plugin\Api\Controllers;
 
 use Grav\Common\Page\Interfaces\PageInterface;
+use Grav\Common\Page\Medium\AbstractMedia;
 use Grav\Common\Yaml;
 use Grav\Framework\Psr7\Response;
 use Grav\Plugin\Api\Exceptions\NotFoundException;
 use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Response\ApiResponse;
+use Grav\Plugin\Api\Services\PathContainment;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -42,7 +44,11 @@ class MediaController extends AbstractApiController
         'width', 'height', 'mime', 'size', 'filesize', 'modified', 'upload', 'type',
     ];
 
-    /** Fallback field set when no `media_metadata.fields` is configured. */
+    /**
+     * The built-in fields. They stay in the editor whatever
+     * `media_metadata.fields` lists, unless an entry with the same key sets
+     * `remove: true`; an entry with the same key replaces the built-in one.
+     */
     private const DEFAULT_META_FIELDS = [
         ['key' => 'alt', 'label' => 'Alt Text', 'type' => 'text'],
         ['key' => 'title', 'label' => 'Title', 'type' => 'text'],
@@ -50,6 +56,15 @@ class MediaController extends AbstractApiController
         ['key' => 'description', 'label' => 'Description', 'type' => 'textarea'],
         ['key' => 'tags', 'label' => 'Tags', 'type' => 'tags'],
     ];
+
+    /**
+     * Older sidecar keys core still renders for a built-in field. Core's
+     * MediaObjectTrait::parsedownElement() falls back from `alt` to
+     * `alt_text`, and the Media docs' metafile example uses `alt_text`, so a
+     * sidecar holding only `alt_text` is edited through the Alt Text field
+     * and keeps its key (admin2#227).
+     */
+    private const META_KEY_ALIASES = ['alt' => 'alt_text'];
 
     /** Maximum number of entries kept in a `tags` (list) field. */
     private const MAX_TAGS = 50;
@@ -89,7 +104,7 @@ class MediaController extends AbstractApiController
     {
         $this->requirePermission($request, 'api.media.write');
 
-        $page = $this->findPageOrFail($request, 'update');
+        $page = $this->findPageOrFail($request, 'media');
         $pagePath = $page->path();
 
         if (!$pagePath || !is_dir($pagePath)) {
@@ -100,6 +115,16 @@ class MediaController extends AbstractApiController
 
         if ($uploadedFiles === []) {
             throw new ValidationException('No files were uploaded.');
+        }
+
+        // A page's Markdown or frontmatter.yaml is the page, not its media, so
+        // a media write may not replace it (checked before anything is stored).
+        foreach ($uploadedFiles as $file) {
+            if (self::isPageContentFile((string) $file->getClientFilename())) {
+                throw new ValidationException(
+                    "'" . basename((string) $file->getClientFilename()) . "' is part of the page, not its media."
+                );
+            }
         }
 
         // Honor per-field upload settings (random_name, accept, ...) when the
@@ -150,12 +175,18 @@ class MediaController extends AbstractApiController
     {
         $this->requirePermission($request, 'api.media.write');
 
-        $page = $this->findPageOrFail($request, 'update');
+        $page = $this->findPageOrFail($request, 'media');
         $filename = $this->getSafeFilename($request);
         $pagePath = $page->path();
 
         if (!$pagePath) {
             throw new NotFoundException('Page directory does not exist on disk.');
+        }
+
+        // The page's own Markdown and frontmatter.yaml aren't media, and the
+        // media listing never shows them: deleting the page is DELETE /pages.
+        if (self::isPageContentFile($filename)) {
+            throw new NotFoundException("Media file '{$filename}' not found on this page.");
         }
 
         // Collect every physical file backing this medium: the base file, its
@@ -220,7 +251,7 @@ class MediaController extends AbstractApiController
     {
         $this->requirePermission($request, 'api.media.write');
 
-        $page = $this->findPageOrFail($request, 'update');
+        $page = $this->findPageOrFail($request, 'media');
         $filename = $this->getSafeFilename($request);
         $filePath = $this->requirePageMediaFile($page->path(), $filename);
 
@@ -248,7 +279,7 @@ class MediaController extends AbstractApiController
     {
         $this->requirePermission($request, 'api.media.write');
 
-        $page = $this->findPageOrFail($request, 'update');
+        $page = $this->findPageOrFail($request, 'media');
         $filename = $this->getSafeFilename($request);
         $filePath = $this->requirePageMediaFile($page->path(), $filename);
 
@@ -266,6 +297,115 @@ class MediaController extends AbstractApiController
     }
 
     /**
+     * POST /pages/{route}/media/batch/meta - Apply metadata to several page
+     * media files at once. The site media counterpart is the oldest batch
+     * route; this mirrors it so a page gallery does not need one request per
+     * image.
+     *
+     * The shared field map is validated once before anything is written, so an
+     * invalid value (or a `required` field sent empty) fails the whole request
+     * with a 422. Each filename is then handled on its own: a filename that is
+     * invalid or missing is reported in its own `results` row without stopping
+     * the rest.
+     */
+    public function batchPageMediaMeta(ServerRequestInterface $request): ResponseInterface
+    {
+        $this->requirePermission($request, 'api.media.write');
+
+        $page = $this->findPageOrFail($request, 'media');
+        $pagePath = $page->path();
+        if (!$pagePath || !is_dir($pagePath)) {
+            throw new NotFoundException('Page directory does not exist on disk.');
+        }
+
+        $body = $this->getRequestBody($request);
+        $this->requireFields($body, ['files', 'fields']);
+
+        $files = $body['files'];
+        $fields = $body['fields'];
+
+        if (!is_array($files) || $files === []) {
+            throw new ValidationException("The 'files' field must be a non-empty array of media filenames.");
+        }
+        if (!is_array($fields)) {
+            throw new ValidationException("The 'fields' field must be an object of metadata values.");
+        }
+
+        $maxBatch = (int) $this->config->get('plugins.api.batch.max_items', 50);
+        if (count($files) > $maxBatch) {
+            throw new ValidationException("Batch metadata updates are limited to {$maxBatch} files.");
+        }
+
+        // The same fields apply to every file, so validate them once: an
+        // invalid value (or a required field sent empty) fails the whole
+        // request instead of producing one identical error row per file.
+        $changes = $this->sanitizeMetaInput($fields);
+
+        $results = [];
+        foreach ($files as $filename) {
+            $label = is_string($filename) ? $filename : '';
+            try {
+                $filename = $this->sanitizePageMediaFilename($label);
+                $filePath = $this->requirePageMediaFile($pagePath, $filename);
+
+                $this->applyMetaChanges($filePath, $changes);
+                $this->fireEvent('onApiMediaMetadataUpdated', ['page' => $page, 'filename' => $filename]);
+
+                $results[] = ['filename' => $filename, 'status' => 'success'];
+            } catch (\Throwable $e) {
+                $results[] = ['filename' => $label, 'status' => 'error', 'message' => $e->getMessage()];
+            }
+        }
+
+        $route = $this->getRouteParam($request, 'route') ?? '';
+        return ApiResponse::create(
+            [
+                'results' => $results,
+                'total' => count($results),
+                'successful' => count(array_filter($results, static fn($r) => $r['status'] === 'success')),
+                'failed' => count(array_filter($results, static fn($r) => $r['status'] === 'error')),
+            ],
+            200,
+            $this->invalidationHeaders([
+                'media:update:pages/' . $route,
+                'pages:update:/' . $route,
+            ]),
+        );
+    }
+
+    /**
+     * Validate a page media filename supplied in a request body.
+     *
+     * The single-file routes take their filename from the `{filename}` route
+     * parameter, where a slash cannot arrive. The batch takes names from JSON,
+     * so they are checked here rather than joined onto the page path and looked
+     * up: page media is flat, and `../` would otherwise reach a file outside
+     * the page folder.
+     *
+     * Both separators are refused on every platform, where the containment
+     * checks only fold `\` on Windows: an entry here is one flat name, so
+     * refusing both keeps it addressing the same file on Unix and Windows.
+     */
+    private function sanitizePageMediaFilename(mixed $filename): string
+    {
+        if (!is_string($filename) || $filename === '') {
+            throw new ValidationException('Filename is required.');
+        }
+
+        if (
+            str_contains($filename, '/')
+            || str_contains($filename, '\\')
+            || str_contains($filename, '..')
+            || str_contains($filename, "\0")
+            || str_starts_with($filename, '.')
+        ) {
+            throw new ValidationException('Invalid filename.');
+        }
+
+        return $filename;
+    }
+
+    /**
      * Absolute paths of every file backing a medium in $dir: the base file
      * `<stem>.<ext>`, its retina variants `<stem>@<N>x.<ext>`, and the
      * `.meta.yaml` sidecar of each. Used by deletion so retina-only images
@@ -278,15 +418,17 @@ class MediaController extends AbstractApiController
     {
         $stem = pathinfo($filename, PATHINFO_FILENAME);
         $ext = pathinfo($filename, PATHINFO_EXTENSION);
-        // <stem>@2x.<ext>, <stem>@3x.<ext>, … (case-insensitive extension)
-        $variantRe = '/^' . preg_quote($stem, '/') . '@\d+x\.' . preg_quote($ext, '/') . '$/i';
+        // <stem>@2x.<ext>, <stem>@3x.<ext>, … (case-insensitive extension).
+        // Core lists a scale above its limit as a medium of its own (admin2#214).
+        $variantRe = '/^' . preg_quote($stem, '/') . '@(\d+)x\.' . preg_quote($ext, '/') . '$/i';
+        $maxScale = defined(AbstractMedia::class . '::MAX_RETINA_SCALE') ? AbstractMedia::MAX_RETINA_SCALE : PHP_INT_MAX;
 
         $files = [];
         foreach (scandir($dir) ?: [] as $entry) {
             if ($entry === '.' || $entry === '..') {
                 continue;
             }
-            if ($entry !== $filename && !preg_match($variantRe, $entry)) {
+            if ($entry !== $filename && !(preg_match($variantRe, $entry, $m) && (int) $m[1] <= $maxScale)) {
                 continue;
             }
             $path = $dir . '/' . $entry;
@@ -482,6 +624,8 @@ class MediaController extends AbstractApiController
 
             $filename = $this->processUploadedFile($file, $targetDir, $settings);
             $uploadedNames[] = $filename;
+            // Each upload adds to the folder, so its cached listing is out of date.
+            unset($this->siteDirEntries[$targetDir]);
             $created[] = $this->serializeSiteFile($targetDir, $filename, $relativePath);
         }
 
@@ -536,16 +680,16 @@ class MediaController extends AbstractApiController
             'path' => $relativePath,
         ]);
 
-        unlink($filePath);
-
-        // Also remove any metadata file
-        $metaPath = $filePath . '.meta.yaml';
-        if (file_exists($metaPath)) {
-            unlink($metaPath);
+        // The base image takes its retina files (and their sidecars) with it:
+        // the listing shows them as that one image (admin2#222).
+        foreach ($this->mediaFileVariants(dirname($filePath), basename($filePath)) as $target) {
+            if (is_file($target)) {
+                unlink($target);
+            }
+            if (!str_ends_with($target, '.meta.yaml')) {
+                $this->removeFromSiteMediaOrder(dirname($target), basename($target));
+            }
         }
-
-        // Keep the folder's order sidecar coherent.
-        $this->removeFromSiteMediaOrder(dirname($filePath), basename($filePath));
 
         // Same null `object` / `page` caveat as the upload side above.
         $this->fireAdminEvent('onAdminAfterDelMedia', [
@@ -617,8 +761,12 @@ class MediaController extends AbstractApiController
      *
      * Body: `{"files": ["a.jpg", "sub/b.png"], "fields": {"tags": ["hero"]}}`.
      * Files are listed by path (relative to the media root) rather than via
-     * `?path=` because a batch targets many files. Each file is validated and
-     * written independently; a failure on one is reported without aborting the
+     * `?path=` because a batch targets many files.
+     *
+     * The field map is validated once up front, so an invalid value fails the
+     * whole request with a 422 instead of repeating the same error for every
+     * file. Each file is then written independently; a per-file problem such as
+     * a missing file is reported in its own result row without aborting the
      * rest.
      */
     public function batchSiteMediaMeta(ServerRequestInterface $request): ResponseInterface
@@ -643,6 +791,11 @@ class MediaController extends AbstractApiController
             throw new ValidationException("Batch metadata updates are limited to {$maxBatch} files.");
         }
 
+        // The same fields apply to every file, so validate them once: an
+        // invalid value (or a required field sent empty) fails the whole
+        // request instead of producing one identical error row per file.
+        $changes = $this->sanitizeMetaInput($fields);
+
         $mediaPath = $this->getSiteMediaPath();
         $results = [];
         $parents = [];
@@ -660,7 +813,7 @@ class MediaController extends AbstractApiController
                     throw new NotFoundException('Media file not found.');
                 }
 
-                $this->applyMetaWrite($filePath, $fields);
+                $this->applyMetaChanges($filePath, $changes);
                 $this->fireEvent('onApiMediaMetadataUpdated', ['path' => $relativePath, 'filename' => basename($relativePath)]);
 
                 $results[] = ['path' => $relativePath, 'status' => 'success'];
@@ -717,7 +870,7 @@ class MediaController extends AbstractApiController
         $this->requirePermission($request, 'api.media.write');
 
         $mediaPath = $this->getSiteMediaPath();
-        $body = json_decode((string) $request->getBody(), true) ?? [];
+        $body = $this->getRequestBody($request);
 
         if (empty($body['path'])) {
             throw new ValidationException('Folder path is required.');
@@ -802,7 +955,7 @@ class MediaController extends AbstractApiController
         $this->requirePermission($request, 'api.media.write');
 
         $mediaPath = $this->getSiteMediaPath();
-        $body = json_decode((string) $request->getBody(), true) ?? [];
+        $body = $this->getRequestBody($request);
 
         if (empty($body['from']) || empty($body['to'])) {
             throw new ValidationException("Both 'from' and 'to' paths are required.");
@@ -819,7 +972,17 @@ class MediaController extends AbstractApiController
         $rawTo = str_replace('\\', '/', (string) $body['to']);
         $toDir = trim(dirname($rawTo), '/.');
         $toName = $this->sanitizeMediaFilename(basename($rawTo), $originalExt);
+        // The stem keeps its dots, so the new name can carry extensions the old
+        // one did not (`note.var.jpg`). Same checks as an upload.
+        $this->validateFileExtension($toName);
         $to = $this->validateRelativePath(($toDir !== '' ? $toDir . '/' : '') . $toName, $mediaPath);
+
+        foreach ([$from, $rawTo, $to] as $name) {
+            $basename = strtolower(basename($name));
+            if (str_ends_with($basename, '.meta.yaml') || $basename === 'media_order.yaml') {
+                throw new ValidationException('Media sidecar files cannot be renamed directly.');
+            }
+        }
 
         $fromAbsolute = $mediaPath . '/' . $from;
         $toAbsolute = $mediaPath . '/' . $to;
@@ -888,7 +1051,7 @@ class MediaController extends AbstractApiController
         $this->requirePermission($request, 'api.media.write');
 
         $mediaPath = $this->getSiteMediaPath();
-        $body = json_decode((string) $request->getBody(), true) ?? [];
+        $body = $this->getRequestBody($request);
 
         if (empty($body['from']) || empty($body['to'])) {
             throw new ValidationException("Both 'from' and 'to' paths are required.");
@@ -942,7 +1105,7 @@ class MediaController extends AbstractApiController
         $this->requirePermission($request, 'api.media.write');
 
         $mediaPath = $this->getSiteMediaPath();
-        $body = json_decode((string) $request->getBody(), true) ?? [];
+        $body = $this->getRequestBody($request);
 
         $relativePath = '';
         if (!empty($body['path'])) {
@@ -1198,11 +1361,21 @@ class MediaController extends AbstractApiController
         }
 
         // A page's media lives inside the page, so rules in its frontmatter
-        // apply here too: a page nobody may edit is a page whose attachments
-        // nobody may replace (getgrav/grav-plugin-admin2#150). This only takes
-        // authority away — permission to touch media still comes from
-        // `api.media.*`, never from a page-level grant.
-        if ($pageAction !== null) {
+        // apply here too (getgrav/grav-plugin-admin2#150). Permission to touch
+        // media at all still comes from `api.media.*`, checked by the caller.
+        //
+        // Changing media needs the right to change THIS page's media: its own
+        // `media` rule, or that block's `update` rule where it says nothing
+        // about media, or the account's `api.pages.write` where it has no rule
+        // at all — so an editor who may only read a page can't change its
+        // attachments either (getgrav/grav-plugin-admin2#209), while a
+        // media-only role can (getgrav/grav-plugin-api#77). Reading media only
+        // honors a deny.
+        if ($pageAction === 'media') {
+            $this->assertPageMediaChangeable($request, $page);
+        } elseif ($pageAction === 'update') {
+            $this->assertPageUpdatable($request, $page);
+        } elseif ($pageAction !== null) {
             $this->assertPageNotDenied($request, $page, $pageAction);
         }
 
@@ -1269,7 +1442,7 @@ class MediaController extends AbstractApiController
         if (file_exists($absolute)) {
             $real = realpath($absolute);
             $realBase = realpath($basePath);
-            if ($real === false || $realBase === false || !str_starts_with($real, $realBase . '/')) {
+            if ($real === false || $realBase === false || !PathContainment::isWithin($real, $realBase)) {
                 throw new ValidationException("Invalid path: '{$path}'.");
             }
         }
@@ -1312,7 +1485,7 @@ class MediaController extends AbstractApiController
         if (file_exists($absolute)) {
             $real = realpath($absolute);
             $realBase = realpath($basePath);
-            if ($real === false || $realBase === false || !str_starts_with($real, $realBase . '/')) {
+            if ($real === false || $realBase === false || !PathContainment::isWithin($real, $realBase)) {
                 throw new ValidationException('Invalid filename.');
             }
         }
@@ -1369,18 +1542,22 @@ class MediaController extends AbstractApiController
 
     /**
      * The configured editable metadata fields, normalized to a list of
-     * `['key' => string, 'label' => string, 'type' => 'text'|'textarea'|'tags'|'select']`.
+     * `['key' => string, 'label' => string, 'type' => string]` where the type
+     * is `text`, `textarea`, `tags`, `pages`, `select`, `number`, `date` or
+     * `boolean`.
      * Entries with an unsafe/reserved key are dropped, an unknown type becomes
-     * `text`, and a `select` also carries `options` (stored value => display
-     * label) and is dropped when it has no usable options. An empty or absent
-     * config falls back to the built-in defaults.
+     * `text`, a `select` also carries `options` (stored value => display
+     * label) and is dropped when it has no usable options, a `number` may carry
+     * `min`/`max` bounds, and a `required` field carries `required => true`.
+     * The built-in fields are always included unless removed (see
+     * {@see withDefaultMetaFields()}).
      *
-     * @return list<array{key: string, label: string, type: string, options?: array<string, string>}>
+     * @return list<array{key: string, label: string, type: string, options?: array<string, string>, min?: int|float, max?: int|float, required?: true}>
      */
     private function getMetadataFieldDefs(): array
     {
         $configured = $this->config->get('plugins.api.media_metadata.fields');
-        $source = is_array($configured) && $configured !== [] ? $configured : self::DEFAULT_META_FIELDS;
+        $source = $this->withDefaultMetaFields(is_array($configured) ? $configured : []);
 
         $defs = [];
         $seen = [];
@@ -1397,7 +1574,7 @@ class MediaController extends AbstractApiController
                 continue;
             }
             $type = (string) ($entry['type'] ?? 'text');
-            if (!in_array($type, ['text', 'textarea', 'tags', 'select'], true)) {
+            if (!in_array($type, ['text', 'textarea', 'tags', 'pages', 'select', 'number', 'date', 'boolean'], true)) {
                 $type = 'text';
             }
             $label = trim((string) ($entry['label'] ?? '')) ?: $key;
@@ -1410,12 +1587,64 @@ class MediaController extends AbstractApiController
                 }
                 $def['options'] = $options;
             }
+            if ($type === 'number') {
+                $min = $this->normalizeNumberBound($entry['min'] ?? null);
+                if ($min !== null) {
+                    $def['min'] = $min;
+                }
+                $max = $this->normalizeNumberBound($entry['max'] ?? null);
+                if ($max !== null) {
+                    $def['max'] = $max;
+                }
+            }
+            if (!empty($entry['required'])) {
+                $def['required'] = true;
+            }
 
             $seen[$key] = true;
             $defs[] = $def;
         }
 
-        return $defs !== [] ? $defs : self::DEFAULT_META_FIELDS;
+        return $defs;
+    }
+
+    /**
+     * The configured field list, in its own order, followed by every built-in
+     * field it doesn't mention, so adding one custom field can't take
+     * alt/title/caption/description/tags out of the editor
+     * (getgrav/grav-plugin-api#76). An entry with `remove: true` takes its key
+     * out wherever it appears: Grav merges this list with the shipped one
+     * position by position, so the same key may also be present further down.
+     *
+     * @param array<mixed> $configured
+     * @return list<array<mixed>>
+     */
+    private function withDefaultMetaFields(array $configured): array
+    {
+        $keyOf = static fn (array $entry): string => trim((string) ($entry['key'] ?? ''));
+
+        $removed = [];
+        $list = [];
+        foreach ($configured as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            if (!empty($entry['remove'])) {
+                $removed[$keyOf($entry)] = true;
+                continue;
+            }
+            $list[] = $entry;
+        }
+        $list = array_values(array_filter($list, static fn (array $entry): bool => !isset($removed[$keyOf($entry)])));
+
+        $present = array_flip(array_map($keyOf, $list));
+        foreach (self::DEFAULT_META_FIELDS as $default) {
+            if (!isset($present[$default['key']]) && !isset($removed[$default['key']])) {
+                $list[] = $default;
+            }
+        }
+
+        return $list;
     }
 
     /**
@@ -1443,6 +1672,25 @@ class MediaController extends AbstractApiController
         }
 
         return $normalized;
+    }
+
+    /**
+     * Normalize a `number` field's configured `min`/`max` bound. Accepts an
+     * int, a float, or a numeric string; anything else (including an empty
+     * value or a non-finite number) means "no bound".
+     */
+    private function normalizeNumberBound(mixed $bound): int|float|null
+    {
+        if (is_int($bound) || is_float($bound)) {
+            return is_finite((float) $bound) ? $bound : null;
+        }
+        if (!is_string($bound) || !is_numeric(trim($bound))) {
+            return null;
+        }
+
+        $number = trim($bound) + 0;
+
+        return is_float($number) && !is_finite($number) ? null : $number;
     }
 
     /**
@@ -1557,7 +1805,7 @@ class MediaController extends AbstractApiController
      * unknown operator, or an operator disallowed for the field's type.
      *
      * @param array<string, string> $typeByKey field key => field type
-     * @return array{0: string, 1: string, 2: string|list<string>}|null
+     * @return array{0: string, 1: string, 2: string|bool|list<string|bool>}|null
      */
     private function parseFilterClause(string $clause, array $typeByKey, int $maxLen): ?array
     {
@@ -1579,7 +1827,7 @@ class MediaController extends AbstractApiController
             $rawValue = $parts[2];
         } elseif (count($parts) === 2) {
             // `field:value` shorthand — operator inferred from the field type.
-            $operator = $type === 'tags' ? 'contains' : '==';
+            $operator = $this->isListMetadataType($type) ? 'contains' : '==';
             $rawValue = $parts[1];
         } else {
             throw new ValidationException(
@@ -1591,10 +1839,10 @@ class MediaController extends AbstractApiController
             throw new ValidationException(sprintf("Unsupported filter operator '%s'.", $operator));
         }
 
-        // Type-aware policy: a tags (list) field only takes membership operators.
-        if ($type === 'tags' && !in_array($operator, ['in', 'contains'], true)) {
+        // Type-aware policy: a list field (tags, pages) only takes membership operators.
+        if ($this->isListMetadataType($type) && !in_array($operator, ['in', 'contains'], true)) {
             throw new ValidationException(
-                sprintf("Field '%s' is a tags field; use the 'in' or 'contains' operator.", $field)
+                sprintf("Field '%s' is a %s field; use the 'in' or 'contains' operator.", $field, $type)
             );
         }
 
@@ -1607,7 +1855,38 @@ class MediaController extends AbstractApiController
             $value = $this->sanitizeFilterValue($rawValue, $maxLen);
         }
 
+        // Routes are stored normalized, so `/services/` finds `/services`.
+        if ($type === 'pages') {
+            $value = is_array($value)
+                ? array_map(fn($v) => $this->normalizeMetadataRoute((string) $v) ?? $v, $value)
+                : ($this->normalizeMetadataRoute((string) $value) ?? $value);
+        }
+
+        // A boolean is stored natively, so filter on a real bool too.
+        if ($type === 'boolean') {
+            $value = is_array($value)
+                ? array_map(fn($v) => $this->normalizeFilterBoolean($v), $value)
+                : $this->normalizeFilterBoolean($value);
+        }
+
         return [$field, $operator, $value];
+    }
+
+    /**
+     * Normalize a `boolean` filter value to a real bool, so
+     * `?filter=featured:true` matches the native `true` stored in the sidecar.
+     */
+    private function normalizeFilterBoolean(string $value): bool
+    {
+        $str = strtolower(trim($value));
+        if (in_array($str, ['true', '1'], true)) {
+            return true;
+        }
+        if (in_array($str, ['false', '0'], true)) {
+            return false;
+        }
+
+        throw new ValidationException('A boolean filter accepts true, false, 1 or 0.');
     }
 
     /**
@@ -1653,6 +1932,8 @@ class MediaController extends AbstractApiController
             $value = $value ? '1' : '';
         }
 
+        $this->assertLiteralMetadata((string) $value);
+
         if ($type === 'select') {
             $str = trim((string) $value);
             if ($str === '') {
@@ -1682,7 +1963,177 @@ class MediaController extends AbstractApiController
             $str = mb_substr($str, 0, $maxLen);
         }
 
+        $this->assertLiteralMetadata($str);
+
         return $str;
+    }
+
+    private function assertLiteralMetadata(string $value): void
+    {
+        if (preg_match('/\{(?:\{|%|#)/', $value)) {
+            throw new ValidationException('Media metadata must contain literal text.');
+        }
+    }
+
+    /**
+     * Whether a field type is stored as a native YAML scalar (or a date string)
+     * rather than sanitized text.
+     */
+    private function isTypedMetadataType(string $type): bool
+    {
+        return $type === 'number' || $type === 'date' || $type === 'boolean';
+    }
+
+    /**
+     * Whether a field type holds a list of values (a YAML sequence in the
+     * sidecar): `tags`, or `pages`, a list of page routes.
+     */
+    private function isListMetadataType(string $type): bool
+    {
+        return $type === 'tags' || $type === 'pages';
+    }
+
+    /**
+     * Sanitize a value for a typed (`number`, `date`, `boolean`) field. These
+     * are stored as native YAML scalars so the sidecar reads the way a person
+     * would write it by hand: an int/float for `number`, a quoted `Y-m-d`
+     * string for `date`, and `true` for `boolean`. Returns `null` when the
+     * value clears the field, so `0` and `false` stay valid values.
+     *
+     * @param array<string, mixed> $def Field definition from getMetadataFieldDefs().
+     */
+    private function sanitizeTypedMetadataValue(mixed $value, array $def): mixed
+    {
+        if (is_array($value) || is_object($value)) {
+            throw new ValidationException('Metadata values must be plain text.');
+        }
+
+        $type = $def['type'];
+
+        if ($type === 'boolean') {
+            return $this->sanitizeBooleanValue($value);
+        }
+
+        if ($type === 'date') {
+            $str = trim((string) $value);
+            if ($str === '') {
+                return null;
+            }
+            if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $str, $parts)
+                || !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
+                throw new ValidationException('Metadata value must be a valid date in YYYY-MM-DD form.');
+            }
+
+            return $str;
+        }
+
+        // number
+        $raw = is_string($value) ? trim($value) : $value;
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+        if (is_bool($raw) || !is_numeric($raw)) {
+            throw new ValidationException('Metadata value must be a number.');
+        }
+
+        $number = $raw + 0;
+        if (is_float($number) && !is_finite($number)) {
+            throw new ValidationException('Metadata value must be a finite number.');
+        }
+        if (isset($def['min']) && $number < $def['min']) {
+            throw new ValidationException(sprintf('Metadata value must be at least %s.', $def['min']));
+        }
+        if (isset($def['max']) && $number > $def['max']) {
+            throw new ValidationException(sprintf('Metadata value must be at most %s.', $def['max']));
+        }
+
+        return $number;
+    }
+
+    /**
+     * Normalize a `boolean` write value: `true`/`1` store `true`, while
+     * `false`/`0` and an empty value clear the field — a stored `'false'`
+     * string is truthy in Twig. Anything else is rejected.
+     */
+    private function sanitizeBooleanValue(mixed $value): ?bool
+    {
+        if (is_bool($value)) {
+            return $value ?: null;
+        }
+        if ($value === null) {
+            return null;
+        }
+        if (is_int($value) || is_float($value)) {
+            if ($value == 1) {
+                return true;
+            }
+            if ($value == 0) {
+                return null;
+            }
+        }
+        if (is_string($value)) {
+            $str = strtolower(trim($value));
+            if (in_array($str, ['true', '1'], true)) {
+                return true;
+            }
+            if (in_array($str, ['false', '0', ''], true)) {
+                return null;
+            }
+        }
+
+        throw new ValidationException('Metadata value must be true or false.');
+    }
+
+    /**
+     * Read a typed field's stored value for the response. A `number` comes back
+     * as a JSON number and a `boolean` as a JSON boolean; a `date` comes back as
+     * `Y-m-d`, with a hand-written timestamp integer turned back into its day.
+     * A stored value that does not fit the type is returned as-is rather than
+     * rejected, so a curator can fix it in the editor.
+     */
+    private function readTypedMetadataValue(mixed $raw, string $type): mixed
+    {
+        if ($type === 'boolean') {
+            if (is_bool($raw)) {
+                return $raw;
+            }
+            if ($raw === null || $raw === '') {
+                return false;
+            }
+            if (is_int($raw) || is_float($raw)) {
+                return $raw != 0;
+            }
+            if (is_string($raw)) {
+                $str = strtolower(trim($raw));
+                if (in_array($str, ['true', '1'], true)) {
+                    return true;
+                }
+                if (in_array($str, ['false', '0'], true)) {
+                    return false;
+                }
+            }
+
+            return $raw;
+        }
+
+        if ($type === 'date') {
+            // A hand-written `taken: 2026-10-19` arrives from YAML as a Unix
+            // timestamp; show the day rather than the integer.
+            return is_int($raw) ? gmdate('Y-m-d', $raw) : ($raw ?? '');
+        }
+
+        // number
+        if ($raw === null) {
+            return '';
+        }
+        if (is_int($raw) || is_float($raw)) {
+            return $raw;
+        }
+        if (is_string($raw) && is_numeric(trim($raw))) {
+            return trim($raw) + 0;
+        }
+
+        return $raw;
     }
 
     /**
@@ -1727,6 +2178,64 @@ class MediaController extends AbstractApiController
         }
 
         return $tags;
+    }
+
+    /**
+     * Sanitize an incoming `pages` value into a clean list of page routes.
+     * Accepts an array of routes or a comma-separated string. Each entry must
+     * be a route (`/services`, `/blog/my-post`): it is trimmed, given a leading
+     * slash if it has none, and loses a trailing one; anything with spaces,
+     * markup, a scheme or `..` is refused. Duplicates are dropped and the list
+     * is capped at MAX_TAGS. Routes are not checked against the site's pages,
+     * so a page that is renamed or not yet created does not block a save.
+     *
+     * @return list<string>
+     */
+    private function sanitizeMetadataRoutes(mixed $value, int $maxLen): array
+    {
+        if (is_string($value)) {
+            $value = explode(',', $value);
+        }
+        if (!is_array($value)) {
+            throw new ValidationException('A pages value must be a list of page routes.');
+        }
+
+        $routes = [];
+        foreach ($value as $item) {
+            if (!is_string($item)) {
+                throw new ValidationException('Each page must be a route, such as /services.');
+            }
+            if (trim($item) === '') {
+                continue;
+            }
+            $route = $this->normalizeMetadataRoute($item);
+            if ($route === null || mb_strlen($route) > $maxLen) {
+                throw new ValidationException(sprintf("'%s' is not a page route, such as /services.", mb_substr(trim($item), 0, 80)));
+            }
+            if (!in_array($route, $routes, true)) {
+                $routes[] = $route;
+            }
+            if (count($routes) >= self::MAX_TAGS) {
+                break;
+            }
+        }
+
+        return $routes;
+    }
+
+    /**
+     * A page route in its stored form (leading slash, no trailing slash), or
+     * null when the text is not a route.
+     */
+    private function normalizeMetadataRoute(string $route): ?string
+    {
+        $route = trim($route);
+        if ($route === '' || !preg_match('#^/?[\p{L}\p{N}._~@+\-/]*$#u', $route) || str_contains($route, '..') || str_contains($route, '//')) {
+            return null;
+        }
+        $route = '/' . trim($route, '/');
+
+        return $route;
     }
 
     /**
@@ -1777,20 +2286,23 @@ class MediaController extends AbstractApiController
         $defs = $this->getMetadataFieldDefs();
 
         $fields = [];
-        $managedKeys = [];
+        $managedKeys = array_fill_keys(array_column($defs, 'key'), true);
         foreach ($defs as $def) {
             $key = $def['key'];
-            $managedKeys[$key] = true;
-            $raw = $stored[$key] ?? null;
+            $storedKey = $this->storedMetaKey($stored, $key, $managedKeys);
+            $managedKeys[$storedKey] = true;
+            $raw = $stored[$storedKey] ?? null;
 
-            if ($def['type'] === 'tags') {
-                // Normalize to a clean list of strings for the tag editor.
+            if ($this->isListMetadataType($def['type'])) {
+                // Normalize to a clean list of strings for the list editor.
                 $value = is_array($raw)
                     ? array_values(array_filter(array_map(
                         static fn($t) => is_scalar($t) ? (string) $t : '',
                         $raw,
                     ), static fn($t) => $t !== ''))
                     : (is_scalar($raw) && $raw !== '' ? [(string) $raw] : []);
+            } elseif ($this->isTypedMetadataType($def['type'])) {
+                $value = $this->readTypedMetadataValue($raw, $def['type']);
             } else {
                 $value = is_scalar($raw) ? (string) $raw : '';
             }
@@ -1804,6 +2316,14 @@ class MediaController extends AbstractApiController
             if ($def['type'] === 'select') {
                 // An object, so numeric option keys never serialize as a JSON list.
                 $field['options'] = (object) $def['options'];
+            }
+            foreach (['min', 'max'] as $bound) {
+                if (isset($def[$bound])) {
+                    $field[$bound] = $def[$bound];
+                }
+            }
+            if (!empty($def['required'])) {
+                $field['required'] = true;
             }
             $fields[] = $field;
         }
@@ -1826,15 +2346,34 @@ class MediaController extends AbstractApiController
 
     /**
      * Apply an incoming field map to a media file's sidecar. Only configured,
-     * non-reserved fields present in the input are changed (empty value clears
-     * the key); all other keys are preserved. An emptied sidecar is removed.
+     * non-reserved fields present in the input are changed (an empty value
+     * clears the key); all other keys are preserved. An emptied sidecar is
+     * removed.
      *
      * @param array<string, mixed> $input
      */
     private function applyMetaWrite(string $filePath, array $input): void
     {
-        $stored = $this->readMetaSidecar($filePath);
+        $this->applyMetaChanges($filePath, $this->sanitizeMetaInput($input));
+    }
+
+    /**
+     * Validate and normalize an incoming field map against the configured
+     * fields. Returns only the keys that were sent, mapped to the value to
+     * store, or `null` when the field is cleared. Throws
+     * {@see ValidationException} for an invalid value, or for a `required`
+     * field that was sent empty.
+     *
+     * A key absent from the map is never touched, so a request that only sends
+     * `alt` leaves a required `copyright` as it was.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    private function sanitizeMetaInput(array $input): array
+    {
         $maxLen = $this->getMetadataMaxLength();
+        $changes = [];
 
         foreach ($this->getMetadataFieldDefs() as $def) {
             $key = $def['key'];
@@ -1844,16 +2383,42 @@ class MediaController extends AbstractApiController
 
             if ($def['type'] === 'tags') {
                 $tags = $this->sanitizeMetadataList($input[$key], $maxLen);
-                if ($tags === []) {
-                    unset($stored[$key]);
-                } else {
-                    $stored[$key] = $tags;
-                }
-                continue;
+                $value = $tags === [] ? null : $tags;
+            } elseif ($def['type'] === 'pages') {
+                $routes = $this->sanitizeMetadataRoutes($input[$key], $maxLen);
+                $value = $routes === [] ? null : $routes;
+            } elseif ($this->isTypedMetadataType($def['type'])) {
+                $value = $this->sanitizeTypedMetadataValue($input[$key], $def);
+            } else {
+                $text = $this->sanitizeMetadataValue($input[$key], $def['type'], $maxLen, $def['options'] ?? []);
+                $value = $text === '' ? null : $text;
             }
 
-            $value = $this->sanitizeMetadataValue($input[$key], $def['type'], $maxLen, $def['options'] ?? []);
-            if ($value === '') {
+            if ($value === null && !empty($def['required'])) {
+                throw new ValidationException(sprintf("Metadata field '%s' is required and cannot be empty.", $key));
+            }
+
+            $changes[$key] = $value;
+        }
+
+        return $changes;
+    }
+
+    /**
+     * Write an already-sanitized change map (as returned by
+     * {@see sanitizeMetaInput()}) to a media file's sidecar. A `null` value
+     * removes the key.
+     *
+     * @param array<string, mixed> $changes key => value, null to clear
+     */
+    private function applyMetaChanges(string $filePath, array $changes): void
+    {
+        $stored = $this->readMetaSidecar($filePath);
+        $managedKeys = array_fill_keys(array_column($this->getMetadataFieldDefs(), 'key'), true);
+
+        foreach ($changes as $key => $value) {
+            $key = $this->storedMetaKey($stored, $key, $managedKeys);
+            if ($value === null) {
                 unset($stored[$key]);
             } else {
                 $stored[$key] = $value;
@@ -1870,11 +2435,37 @@ class MediaController extends AbstractApiController
     private function clearMetaFields(string $filePath): void
     {
         $stored = $this->readMetaSidecar($filePath);
-        foreach ($this->getMetadataFieldDefs() as $def) {
-            unset($stored[$def['key']]);
+        $defs = $this->getMetadataFieldDefs();
+        $managedKeys = array_fill_keys(array_column($defs, 'key'), true);
+        foreach ($defs as $def) {
+            unset($stored[$this->storedMetaKey($stored, $def['key'], $managedKeys)], $stored[$def['key']]);
         }
 
         $this->writeMetaSidecar($filePath, $stored);
+    }
+
+    /**
+     * The sidecar key that holds a field's value: its alias (see
+     * {@see META_KEY_ALIASES}) when the field's own key is empty and the alias
+     * is set, the same precedence core renders with. An alias that is itself a
+     * configured field is never borrowed.
+     *
+     * @param array<string, mixed> $stored
+     * @param array<string, true> $managedKeys
+     */
+    private function storedMetaKey(array $stored, string $key, array $managedKeys): string
+    {
+        $alias = self::META_KEY_ALIASES[$key] ?? null;
+        if ($alias === null || isset($managedKeys[$alias])) {
+            return $key;
+        }
+
+        $own = $stored[$key] ?? null;
+        $aliased = $stored[$alias] ?? null;
+
+        return ($own === null || $own === '') && is_scalar($aliased) && (string) $aliased !== ''
+            ? $alias
+            : $key;
     }
 
     /**
@@ -1918,7 +2509,8 @@ class MediaController extends AbstractApiController
      * entries are never entered, so a dot-folder at any depth is skipped along
      * with everything inside it, the same as the listing, the folder counts and
      * validateRelativePath() treat it (#50). The `.meta.yaml` and
-     * `media_order.yaml` sidecars are skipped too. Shared by search and the
+     * `media_order.yaml` sidecars are skipped too, and so are the `@Nx` retina
+     * files of a base image (admin2#222). Shared by search and the
      * dashboard's media count so both agree with what the user can browse.
      *
      * @return \Generator<\SplFileInfo>
@@ -1934,11 +2526,34 @@ class MediaController extends AbstractApiController
 
         foreach ($tree as $file) {
             $name = $file->getFilename();
-            if (!$file->isFile() || str_ends_with($name, '.meta.yaml') || $name === self::MEDIA_ORDER_FILE) {
+            if (!$file->isFile() || str_ends_with($name, '.meta.yaml') || $name === self::MEDIA_ORDER_FILE
+                || self::isGroupedRetinaFile($file->getPath(), $name)) {
                 continue;
             }
             yield $file;
         }
+    }
+
+    /**
+     * Whether $name is a retina file (`photo@2x.jpg`) whose base image
+     * (`photo.jpg`) is in $dir too. Core lists such a set as the one base
+     * medium with the others as its srcset, in page media and for
+     * `media://photo.jpg`, so site media lists it once as well (admin2#222).
+     * A retina file without its base is listed under its own name.
+     */
+    public static function isGroupedRetinaFile(string $dir, string $name): bool
+    {
+        // Same pattern as core's AbstractMedia::getFileParts().
+        if (!preg_match('/^(.*)@(\d+)x\.(.*)$/', $name, $m)) {
+            return false;
+        }
+        $scale = (int) $m[2];
+        $maxScale = defined(AbstractMedia::class . '::MAX_RETINA_SCALE') ? AbstractMedia::MAX_RETINA_SCALE : PHP_INT_MAX;
+        if ($scale < 2 || $scale > $maxScale) {
+            return false;
+        }
+
+        return is_file($dir . '/' . $m[1] . '.' . $m[3]);
     }
 
     /**
@@ -2088,8 +2703,10 @@ class MediaController extends AbstractApiController
                     'file_count' => $fileCount,
                 ];
             } else {
-                // Skip metadata files and the order sidecar
-                if (str_ends_with($name, '.meta.yaml') || $name === self::MEDIA_ORDER_FILE) {
+                // Skip metadata files, the order sidecar, and the retina
+                // files of a base image, which list as that image.
+                if (str_ends_with($name, '.meta.yaml') || $name === self::MEDIA_ORDER_FILE
+                    || self::isGroupedRetinaFile($absolutePath, $name)) {
                     continue;
                 }
                 $files[] = $name;
@@ -2123,7 +2740,8 @@ class MediaController extends AbstractApiController
             }
             if ($child->isDir()) {
                 $childrenCount++;
-            } elseif (!str_ends_with($name, '.meta.yaml') && $name !== self::MEDIA_ORDER_FILE) {
+            } elseif (!str_ends_with($name, '.meta.yaml') && $name !== self::MEDIA_ORDER_FILE
+                && !self::isGroupedRetinaFile($absolutePath, $name)) {
                 $fileCount++;
             }
         }
@@ -2228,6 +2846,40 @@ class MediaController extends AbstractApiController
         return !preg_match('#^' . $userPath . '/(config|env|accounts)(/|$)#i', $relative);
     }
 
+    /** @var array<string, list<string>> Folder listings read by siteRetinaScales(), per request. */
+    private array $siteDirEntries = [];
+
+    /**
+     * Scales of the `@Nx` retina files next to a site media image, e.g. [2, 3]
+     * for photo@2x.jpg and photo@3x.jpg beside photo.jpg. The listing hides
+     * those files under the base image (admin2#222), so this is how a client
+     * can tell they are there.
+     *
+     * @return list<int>
+     */
+    private function siteRetinaScales(string $dir, string $filename): array
+    {
+        $stem = pathinfo($filename, PATHINFO_FILENAME);
+        $ext = pathinfo($filename, PATHINFO_EXTENSION);
+        if ($ext === '' || preg_match('/@\d+x$/', $stem)) {
+            return [];
+        }
+
+        $entries = $this->siteDirEntries[$dir] ??= (scandir($dir) ?: []);
+        $variantRe = '/^' . preg_quote($stem, '/') . '@(\d+)x\.' . preg_quote($ext, '/') . '$/i';
+        $maxScale = defined(AbstractMedia::class . '::MAX_RETINA_SCALE') ? AbstractMedia::MAX_RETINA_SCALE : PHP_INT_MAX;
+
+        $scales = [];
+        foreach ($entries as $entry) {
+            if (preg_match($variantRe, $entry, $m) && (int) $m[1] >= 2 && (int) $m[1] <= $maxScale) {
+                $scales[(int) $m[1]] = (int) $m[1];
+            }
+        }
+        ksort($scales);
+
+        return array_values($scales);
+    }
+
     /**
      * Build a serialized array for a raw file in the site media directory.
      * Used when we don't have Grav Medium objects available.
@@ -2250,11 +2902,17 @@ class MediaController extends AbstractApiController
         // Alt/title from the `.meta.yaml` sidecar so the media panel can insert
         // `![alt](file)` rather than overwriting alt with the filename.
         $meta = $this->readMetaSidecar($filePath);
-        if (isset($meta['alt']) && is_scalar($meta['alt']) && (string) $meta['alt'] !== '') {
-            $data['alt'] = (string) $meta['alt'];
+        $alt = $meta[$this->storedMetaKey($meta, 'alt', [])] ?? null;
+        if (is_scalar($alt) && (string) $alt !== '') {
+            $data['alt'] = (string) $alt;
         }
         if (isset($meta['title']) && is_scalar($meta['title']) && (string) $meta['title'] !== '') {
             $data['title'] = (string) $meta['title'];
+        }
+
+        // `@Nx` retina files grouped under this one (admin2#222).
+        if ($retina = $this->siteRetinaScales($basePath, $filename)) {
+            $data['retina'] = $retina;
         }
 
         if (str_starts_with($mime, 'image/') && $mime !== 'image/svg+xml') {

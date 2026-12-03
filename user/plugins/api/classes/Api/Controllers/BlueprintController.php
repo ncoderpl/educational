@@ -12,6 +12,10 @@ use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Response\ApiResponse;
 use Grav\Plugin\Api\Services\BlueprintLoader;
 use Grav\Plugin\Api\Services\ConfigScopes;
+use Grav\Plugin\Api\Services\IconSets;
+use Grav\Plugin\Api\Services\ModuleTypeTitles;
+use Grav\Plugin\Api\Services\PathContainment;
+use Grav\Plugin\Api\Services\UnsubscribedHandlers;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use RocketTheme\Toolbox\Event\Event;
@@ -144,6 +148,12 @@ class BlueprintController extends AbstractApiController
      */
     private function filterPageTypes(array $types, bool $modular): array
     {
+        // Modules are named after their blueprints before anything else sees
+        // the list, so a plugin's handler below can still rename one.
+        if ($modular) {
+            $types = $this->moduleTypeTitles()->apply($types);
+        }
+
         $key = $modular ? 'plugins.admin.hide_modular_page_types' : 'plugins.admin.hide_page_types';
 
         // Exact key first, otherwise treat the entry as a pattern — the same
@@ -166,7 +176,9 @@ class BlueprintController extends AbstractApiController
         $event = new Event(['types' => &$types]);
 
         $this->grav->fireEvent($name, $event);
-        $this->notifyUnsubscribedPageTypeHandlers($name, $event);
+        // Plugins that registered this handler behind an isAdmin() check never
+        // subscribed during an API request. See UnsubscribedHandlers.
+        UnsubscribedHandlers::notify($this->grav, $name, $event);
 
         // Classic passes `types` by reference, and handlers commonly assign a
         // rebuilt array back to `$event['types']` rather than mutating in
@@ -176,64 +188,32 @@ class BlueprintController extends AbstractApiController
         return is_array($updated) ? $updated : $types;
     }
 
-    /**
-     * Call page-type handlers belonging to plugins that never got the chance to
-     * subscribe.
-     *
-     * Plugins written for classic admin register these two handlers inside an
-     * `isAdmin()` check in onPluginsInitialized. `isAdmin()` is simply
-     * `isset($grav['admin'])`, and during an API request the admin proxy is not
-     * registered until routing, which happens after every plugin has already
-     * initialised. Those plugins therefore never subscribed, and firing the
-     * event alone would reach nobody — the customisation would silently stop
-     * working the moment a site moved to the new admin.
-     *
-     * Rather than register the admin proxy earlier, which would put every API
-     * request into admin scope before it has been authenticated, this bridges
-     * only these two events: any enabled plugin exposing a matching method that
-     * is not already listening gets called directly. Plugins that did subscribe
-     * are skipped, so nothing runs twice.
-     */
-    private function notifyUnsubscribedPageTypeHandlers(string $name, Event $event): void
+    /** The icon sets themes and plugins register, asked for once per request. */
+    private function iconSets(): IconSets
     {
-        $plugins = $this->grav['plugins'] ?? null;
-        if (!$plugins) {
-            return;
-        }
+        return $this->iconSets ??= new IconSets($this->grav);
+    }
 
-        $subscribed = [];
-        foreach ($this->grav['events']->getListeners($name) as $listener) {
-            if (is_array($listener) && isset($listener[0]) && is_object($listener[0])) {
-                $subscribed[spl_object_id($listener[0])] = true;
-            }
-        }
+    /**
+     * The blueprint titles of the modular types, for the Add Module list and a
+     * module's Template select. One instance per request, so each type's
+     * blueprint is read once however many lists ask.
+     */
+    private function moduleTypeTitles(): ModuleTypeTitles
+    {
+        return $this->moduleTypeTitles ??= new ModuleTypeTitles(
+            static function (string $type): array {
+                $registered = Pages::getTypes()[$type] ?? [];
 
-        foreach ($plugins as $plugin) {
-            if (!is_object($plugin)
-                || isset($subscribed[spl_object_id($plugin)])
-                || !method_exists($plugin, $name)) {
-                continue;
-            }
+                return is_array($registered) ? $registered : [];
+            },
+            fn (string $label): string => $this->translateLabel($label),
+            function (string $url): ?string {
+                $path = $this->grav['locator']->findResource($url, true);
 
-            // Disabled plugins are still instantiated in the collection, and
-            // Plugins::init() skips them when subscribing. Do the same here.
-            $slug = $plugin->name ?? null;
-            if (!$slug || !$this->grav['config']->get("plugins.{$slug}.enabled", false)) {
-                continue;
-            }
-
-            try {
-                $plugin->{$name}($event);
-            } catch (Throwable $e) {
-                // One misbehaving plugin must not take the template list down.
-                $this->grav['log']->warning(sprintf(
-                    '[api] %s handler in %s failed: %s',
-                    $name,
-                    get_class($plugin),
-                    $e->getMessage()
-                ));
-            }
-        }
+                return is_string($path) ? $path : null;
+            },
+        );
     }
 
     /**
@@ -540,6 +520,11 @@ class BlueprintController extends AbstractApiController
 
     /**
      * GET /blueprints/users/permissions - Get all registered permission actions.
+     *
+     * Each action carries `grantable`: whether the caller may grant it to an
+     * account. A super admin may grant everything; anyone else only what their
+     * own account holds (see assertCanGrantAccess()). Admin2 disables the Allow
+     * toggle where it is false.
      */
     public function permissionsBlueprint(ServerRequestInterface $request): ResponseInterface
     {
@@ -549,9 +534,12 @@ class BlueprintController extends AbstractApiController
         /** @var \Grav\Framework\Acl\Permissions $permissions */
         $permissions = $this->grav['permissions'];
 
+        $isSuper = $this->isSuperWithinScope($request);
+        $grantable = fn (string $name): bool => $isSuper || $this->canGrantPermission($request, $name);
+
         $sections = [];
         foreach ($permissions as $name => $action) {
-            $sections[] = $this->serializePermissionAction($action, $name);
+            $sections[] = $this->serializePermissionAction($action, $name, $grantable);
         }
 
         return ApiResponse::create($sections);
@@ -559,8 +547,10 @@ class BlueprintController extends AbstractApiController
 
     /**
      * Recursively serialize a permission action and its children.
+     *
+     * @param callable(string): bool $grantable
      */
-    private function serializePermissionAction(object $action, string $name): array
+    private function serializePermissionAction(object $action, string $name, callable $grantable): array
     {
         $rawLabel = $action->label ?? $name;
         $label = $this->translateLabel($rawLabel);
@@ -568,6 +558,7 @@ class BlueprintController extends AbstractApiController
         $data = [
             'name' => $name,
             'label' => $label,
+            'grantable' => $grantable($name),
         ];
 
         // Check for child actions
@@ -575,7 +566,7 @@ class BlueprintController extends AbstractApiController
         if ($action instanceof \IteratorAggregate || $action instanceof \Traversable) {
             foreach ($action as $child) {
                 // Use $child->name which has the full dotted path (e.g. "admin.login")
-                $children[] = $this->serializePermissionAction($child, $child->name ?? $name);
+                $children[] = $this->serializePermissionAction($child, $child->name ?? $name, $grantable);
             }
         }
 
@@ -1030,7 +1021,7 @@ class BlueprintController extends AbstractApiController
      * classic row picker. We remap each field to a distinct custom type that
      * falls through to the plugin web component:
      *   - data_type: access      → `acl-access`      (Allowed/Denied per action)
-     *   - data_type: permissions → `acl-permissions` (CRUD per group)
+     *   - data_type: permissions → `acl-permissions` (C/R/U/D/M per group)
      *
      * The option lists (access actions / user groups) need `$grav['permissions']`
      * and the groups directory, and the access-actions endpoint is gated on
@@ -1275,6 +1266,10 @@ class BlueprintController extends AbstractApiController
 
     protected bool $pagesEnabled = false;
 
+    private ?ModuleTypeTitles $moduleTypeTitles = null;
+
+    private ?IconSets $iconSets = null;
+
     /**
      * Resolve a data-*@ directive by calling the referenced PHP callable.
      * Supports format: '\Grav\Common\Utils::timezones' or ['method', 'args']
@@ -1318,9 +1313,14 @@ class BlueprintController extends AbstractApiController
                     // pageTypes() needs a type arg. Use the current serialization
                     // context (modular if we're serializing a `modular/*` blueprint,
                     // standard otherwise) so the template selector gets the right
-                    // list baked in.
+                    // list baked in, with the same hide lists, module titles and
+                    // onAdmin(Modular)PageTypes handlers as Add Page / Add Module.
+                    // SelectField keeps a page's own template when it is hidden.
                     if ($method === 'pageTypes') {
                         $result = $class::$method($this->pageTypeContext);
+                        if (is_array($result)) {
+                            $result = $this->filterPageTypes($result, $this->pageTypeContext === 'modular');
+                        }
                     } else {
                         $result = $class::$method();
                     }
@@ -1426,6 +1426,10 @@ class BlueprintController extends AbstractApiController
                 'destination', 'accept', 'random_name', 'avoid_overwriting', 'filesize', 'limit',
                 'use', 'key', 'controls', 'collapsed',
                 'show_all', 'show_modular', 'show_root', 'show_slug',
+                // pages field — classic's start_route / show_fullpath /
+                // limit_levels. A `config-start_route@` reference is already
+                // resolved to `start_route` by Blueprint::init().
+                'start_route', 'show_fullpath', 'limit_levels',
                 'placeholder_key', 'placeholder_value', 'value_type',
                 'btnLabel', 'placement', 'sortby', 'sortby_dir',
                 'sort', 'collapsible', 'min_height', 'selectunique',
@@ -1446,6 +1450,19 @@ class BlueprintController extends AbstractApiController
             foreach ($props as $prop) {
                 if (isset($field[$prop])) {
                     $serialized[$prop] = $field[$prop];
+                }
+            }
+
+            // `iconpicker` with `icons: <set>` lists that set instead of Font
+            // Awesome: a theme or plugin registers it on `onApiIconSets`, and the
+            // icons travel with the field so the picker can draw them at once.
+            // An unknown set is still named, so the picker can say so.
+            if ($type === 'iconpicker' && is_string($field['icons'] ?? null) && trim($field['icons']) !== '') {
+                $serialized['icons'] = trim($field['icons']);
+                $set = $this->iconSets()->get($serialized['icons']);
+                if ($set !== null) {
+                    $set['label'] = $this->translateLabel($set['label']);
+                    $serialized['icon_set'] = $set;
                 }
             }
 
@@ -1548,8 +1565,7 @@ class BlueprintController extends AbstractApiController
                     $serialized['fields'] = $this->serializeFields($field['fields'], '', $elementBase);
                 } else {
                     // For layout containers, don't add prefix (fields bind to their own names)
-                    $layoutTypes = ['tabs', 'tab', 'section', 'fieldset', 'columns', 'column', 'page-exists', 'elements', 'element'];
-                    $childPrefix = in_array($type, $layoutTypes, true) ? $prefix : $fieldPath;
+                    $childPrefix = in_array($type, BlueprintLoader::LAYOUT_TYPES, true) ? $prefix : $fieldPath;
 
                     // Always pass this field's resolved name as the parent so any
                     // leading-dot children bind under it, even when the container is
@@ -1597,7 +1613,8 @@ class BlueprintController extends AbstractApiController
             // Bare path — anchor to the Grav root and confirm it stays inside.
             $root = rtrim(GRAV_ROOT, '/\\');
             $candidate = realpath($root . '/' . ltrim($file, '/\\'));
-            $path = ($candidate && strpos($candidate, $root) === 0) ? $candidate : false;
+            $realRoot = realpath($root) ?: $root;
+            $path = ($candidate && PathContainment::isWithin($candidate, $realRoot)) ? $candidate : false;
         }
 
         if (!$path || !is_file($path) || !is_readable($path)) {

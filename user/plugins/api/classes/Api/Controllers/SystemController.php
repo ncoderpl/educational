@@ -54,7 +54,10 @@ class SystemController extends AbstractApiController
      */
     public function environments(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.system.read');
+        // Any signed-in admin user: only names, and the environment headers
+        // already accept any name from them. Admin2 needs the list to reset a
+        // stale selection and to decide whether to show its switcher.
+        $this->requirePermission($request, 'api.access');
 
         $envService = new EnvironmentService($this->grav);
         $list = [[
@@ -670,8 +673,8 @@ class SystemController extends AbstractApiController
 
         $filename = $this->getRouteParam($request, 'filename');
 
-        // Validate filename (no path traversal)
-        if (!$filename || $filename !== basename($filename) || !str_ends_with($filename, '.zip')) {
+        // Validate filename (no path traversal or NUL bytes)
+        if (!$filename || str_contains($filename, "\0") || $filename !== basename($filename) || !str_ends_with($filename, '.zip')) {
             throw new ValidationException(
                 'Invalid backup filename.',
                 [['field' => 'filename', 'message' => 'Invalid backup filename.']],
@@ -706,7 +709,7 @@ class SystemController extends AbstractApiController
 
         $filename = $this->getRouteParam($request, 'filename');
 
-        if (!$filename || $filename !== basename($filename) || !str_ends_with($filename, '.zip')) {
+        if (!$filename || str_contains($filename, "\0") || $filename !== basename($filename) || !str_ends_with($filename, '.zip')) {
             throw new ValidationException(
                 'Invalid backup filename.',
                 [['field' => 'filename', 'message' => 'Invalid backup filename.']],
@@ -1029,10 +1032,14 @@ class SystemController extends AbstractApiController
      * configured in system.yaml. This endpoint returns locales for which a
      * translation file exists in the admin2 plugin's languages directory —
      * i.e. languages a user can pick for their admin interface.
+     *
+     * Needs only api.access: every admin user picks their own language from
+     * this list, and the answer is locale codes and names, nothing about the
+     * system (getgrav/grav-plugin-api#73).
      */
     public function adminLanguages(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.system.read');
+        $this->requirePermission($request, 'api.access');
 
         $dir = $this->grav['locator']->findResource('plugins://admin2/languages', true);
         $languages = [];

@@ -1,3 +1,29 @@
+# v1.4.20
+## 11/24/2026
+
+1. [](#bugfix)
+    * [security] The create task now refuses an object that already exists, so a user who may only create can no longer change an existing object with it
+    * [security] Updating an object through the Flex API no longer accepts storage details such as its storage key from the request
+    * [security] A Flex form is now checked for access where it is created, so it is no longer shown by a page other than the one it belongs to when the visitor may not use it
+    * [security] The save check for a Flex object now refuses to pass when there is no signed-in user to check, such as when it runs from the command line
+    * Removed the `restrict_page_frontmatter` setting, which has had no effect since 1.4.2
+
+# v1.4.19
+## 11/20/2026
+
+1. [](#improved)
+    * Added PHP 8.6 compatibility (while keeping PHP 8.3+ support): an `id:` route param carrying a NUL byte is no longer taken as a Flex form's object key, and a missing `id:` param no longer passes null to `rawurldecode()` (`onBeforeFlexFormInitialize`); the media proxy returns a clean 404 for a filename containing a NUL byte (`MediaProxyController`); and removed deprecated `ReflectionProperty::setAccessible()` calls from the test suite
+
+# v1.4.18
+## 10/31/2026
+
+1. [](#bugfix)
+    * [security] The security fixes below were found by Anthropic's OSS Scanner
+    * [security] A page whose Flex form names a directory that doesn't exist is now refused, and every Flex form on a page is checked, not only the last one
+    * [security] Objects sent to the Flex API to be created are now checked against the directory's blueprint, and can no longer choose where they are stored
+    * [security] The object and directory views of a page now show only directories that exist and are allowed on the site, so account and group data stays out of page content
+    * [security] The media proxy ignores an `If-Modified-Since` header that is too long to be a date
+
 # v1.4.17
 ## 10/06/2026
 

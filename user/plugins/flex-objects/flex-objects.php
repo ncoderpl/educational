@@ -23,6 +23,7 @@ use Grav\Framework\Route\Route;
 use Grav\Plugin\Api\PermissionResolver;
 use Grav\Plugin\FlexObjects\Api\DirectoryPermission;
 use Grav\Plugin\FlexObjects\Controllers\ObjectController;
+use Grav\Plugin\FlexObjects\FlexFormAuthorizer;
 use Grav\Plugin\FlexObjects\FlexFormFactory;
 use Grav\Plugin\Form\Forms;
 use Grav\Plugin\FlexObjects\Flex;
@@ -293,11 +294,13 @@ class FlexObjectsPlugin extends Plugin
         if (!isset($form['flex']['key']) && $edit === true) {
             /** @var Route $route */
             $route = $this->grav['route'];
-            $id = rawurldecode($route->getGravParam('id'));
-            if (null !== $id) {
-                $form['flex']['key'] = $id;
-                $event['form'] = $form;
+            $id = rawurldecode((string) $route->getGravParam('id'));
+            // A key never contains a NUL byte (PHP 8.6 filesystem calls throw on one), so treat it as no id.
+            if (str_contains($id, "\0")) {
+                $id = '';
             }
+            $form['flex']['key'] = $id;
+            $event['form'] = $form;
         }
     }
 
@@ -488,7 +491,7 @@ class FlexObjectsPlugin extends Plugin
         $forms = $page->getForms();
 
         // Update dynamic flex forms from the page.
-        $form = null;
+        $flexForms = [];
         foreach ($forms as $name => $test) {
             $type = $test['type'] ?? null;
             if ($type === 'flex') {
@@ -497,68 +500,24 @@ class FlexObjectsPlugin extends Plugin
                 // Update the form and add it back to the page.
                 $this->grav->fireEvent('onBeforeFlexFormInitialize', new Event(['page' => $page, 'name' => $name, 'form' => &$form]));
                 $page->addForms([$form], true);
+
+                $flexForms[] = $form;
+                unset($form);
             }
         }
 
         // Make sure the page contains flex.
         $config = $header->flex ?? null;
-        if (!is_array($config) && !$form) {
+        if (!is_array($config) && !$flexForms) {
             return;
         }
 
-        /** @var Route $route */
-        $route = $this->grav['route'];
-
-        $type = $form['flex']['type'] ?? $config['directory'] ?? $route->getGravParam('directory') ?? null;
-        $key = $form['flex']['key'] ?? $config['id'] ?? $route->getGravParam('id') ?? '';
-        if (\is_string($type)) {
-            /** @var Flex $flex */
-            $flex = $this->grav['flex_objects'];
-            $directory = $flex->getDirectory($type);
-        } else {
-            $directory = null;
-        }
-
-        if (!$directory) {
-            return;
-        }
-
-        $create = (bool)($form['actions']['create'] ?? false);
-        $edit = (bool)($form['actions']['edit'] ?? false);
-
-        $scope = $config['access']['scope'] ?? null;
-
-        $object = $key !== '' ? $directory->getObject($key) : null;
-        $hasAccess = null;
-
-        $action = $config['access']['action'] ?? null;
-        if (null === $action) {
-            if (!$form) {
-                $action = $key !== '' ? 'read' : 'list';
-                if (null === $scope) {
-                    $hasAccess = true;
-                }
-            } elseif ($object) {
-                if ($edit) {
-                    $scope = $scope ?? 'admin';
-                    $action = 'update';
-                } else {
-                    $hasAccess = false;
-                }
-            } elseif ($create) {
-                $object = $directory->createObject([], $key);
-                $scope = $scope ?? 'admin';
-                $action = 'create';
-            } else {
+        // Every flex form on the page has to pass, not only the last one.
+        $hasAccess = true;
+        foreach ($flexForms ?: [null] as $form) {
+            if (!$this->isFlexFormAuthorized($form, $config)) {
                 $hasAccess = false;
-            }
-        }
-
-        if ($action && $hasAccess === null) {
-            if ($object instanceof FlexAuthorizeInterface) {
-                $hasAccess = $object->isAuthorized($action, $scope);
-            } else {
-                $hasAccess = $directory->isAuthorized($action, $scope);
+                break;
             }
         }
 
@@ -580,6 +539,20 @@ class FlexObjectsPlugin extends Plugin
             // Override page access settings (allow).
             $page->modifyHeader('access', []);
         }
+    }
+
+    /**
+     * Check the access the current user has to the flex directory (and object) a page, or one of its flex forms, is for.
+     *
+     * A flex form which does not name a directory that exists is denied: there is nothing to check its access against.
+     *
+     * @param array|null $form The flex form, or null when the page only has the flex header.
+     * @param mixed $config The page's `flex` header.
+     * @return bool
+     */
+    protected function isFlexFormAuthorized(?array $form, $config): bool
+    {
+        return FlexFormAuthorizer::isAuthorized($form, $config);
     }
 
     /**

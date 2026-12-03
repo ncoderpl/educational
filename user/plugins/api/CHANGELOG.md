@@ -1,3 +1,346 @@
+# v1.1.30
+## 12/01/2026
+
+1. [](#bugfix)
+    * On multi-language sites, page lists with a content language selected (Admin2's Pages list, tree and columns, the page navigator, module lists and search) show that language's titles and slugs instead of the default language's. Pages without a translation are still listed in the language they fall back to
+    * The Grav Security report says it found no XSS issues in page content, instead of "No issues found", which read as if the whole site had been checked [getgrav/grav#4433](https://github.com/getgrav/grav/issues/4433)
+
+# v1.1.29
+## 11/30/2026
+
+1. [](#bugfix)
+    * Admin2's Plugins page, the updates check and the dashboard counts list every installed plugin again. Since 1.1.24 they could stop at the first plugin whose settings list page types (such as Comments Pro), so the rest showed as not installed and couldn't be updated [admin2#230](https://github.com/getgrav/grav-plugin-admin2/issues/230)
+
+# v1.1.28
+## 11/28/2026
+
+1. [](#new)
+    * `DELETE /admin-next/preferences/site` puts every Admin2 site default back to the built-in ones, for Admin2's Reset to Admin2 defaults. Branding and each user's own preferences are kept
+
+# v1.1.27
+## 11/27/2026
+
+1. [](#new)
+    * The pages list takes `editable=create` to return only the pages the caller may add pages under, for Admin2's Add Page [admin2#226](https://github.com/getgrav/grav-plugin-admin2/issues/226)
+2. [](#bugfix)
+    * A page created through a page-level create grant by someone who may not publish there starts unpublished [admin2#226](https://github.com/getgrav/grav-plugin-admin2/issues/226)
+    * Uploads no longer fail with "Operation not permitted" or a 500 error, or stay readable only by their owner, when the server's temporary folder is on a different disk from the site [#74](https://github.com/getgrav/grav-plugin-api/issues/74) [#82](https://github.com/getgrav/grav-plugin-api/issues/82)
+    * A media file whose metadata holds its alt text as `alt_text`, as in the Media docs' metafile example, shows that text in Admin2's Alt Text field and keeps the `alt_text` key when edited [admin2#227](https://github.com/getgrav/grav-plugin-admin2/issues/227)
+
+# v1.1.26
+## 11/24/2026
+
+1. [](#bugfix)
+    * Removing an account's avatar only deletes a file in the avatars folder, an avatar is only shown from the accounts folder, and changing your own avatar now needs API access like the other changes to your own account
+    * A user manager who is not a super admin can no longer change an account that is a super admin through a group defined in another environment's configuration
+    * Saving a group no longer undoes a change another save made to a different group at the same time
+    * A browser session signed in to a deleted account no longer reaches the API after a new account is given the same username
+    * Changing a page's template on a multi-language site is refused when the page's language is not one of the site's languages, since the language becomes part of the new file name
+    * A page can no longer be created, copied, moved or renamed to a folder name containing `|`, which Grav's page index can't list
+    * Media and blueprint file uploads, and media renames, always refuse the file types Grav treats as dangerous, even when a site's own security settings hold an older list, and follow the same file name rules as form uploads
+    * Thumbnails read a photo's orientation without decoding all of its metadata, and are skipped for images that would take too long or too much memory to decode, as Grav's own image processing does
+    * Blueprint file uploads can no longer write into a folder Grav may read as an environment's configuration, such as `user/<host>/config/` on a site without `user/env/`, while uploads into every other folder work as before
+    * An account that still holds a plain-text `password`, such as one created by hand or brought in by a WordPress or Drupal import, is now saved (which hashes it) as soon as the API returns the account, instead of when its owner first signs in
+
+# v1.1.25
+## 11/24/2026
+
+1. [](#bugfix)
+    * Blueprint `pages` fields now pass `start_route`, `show_fullpath` and `limit_levels` to Admin2, including a `start_route` set from plugin config with `config-start_route@`, so a picker limited to part of the site (such as Module Reuse's "Start in" setting) lists only those pages
+    * Media, site media and blueprint file uploads refuse a file that starts with markup when its extension has no type in `media.types`, since the web server may send such a file with no Content-Type. Sites that attach XML formats such as KML or GPX can add the extension to `media.types` with its MIME type
+    * [security] Deleting an account also deletes its API keys, and API keys and tokens issued before an account was created are refused, so they can't sign in to a later account given the same username
+
+# v1.1.24
+## 11/22/2026
+
+1. [](#improved)
+    * Added PHP 8.6 compatibility (while keeping PHP 8.3+ support): rejected NUL bytes in decoded route parameters (`ApiRouter`), blueprint scopes (`BlueprintPathResolver`), backup filenames (`SystemController`), `AdminProxy::getPage()`, and username inputs (`AuthController`, `UsersController`, `SetupController`, `InvitationsController`) so PHP 8.6 filesystem `ValueError` exceptions return clean 401/422 responses instead of 500s; guarded `DashboardController` feed XML parsing and `preg_grep()` fallbacks; removed deprecated `curl_close()` in `WebhookDispatcher`; and cleaned up test-suite PHP 8.3–8.6 Reflection deprecations
+1. [](#bugfix)
+    * Page types a plugin adds through `onGetPageBlueprints` / `onGetPageTemplates` now reach Admin2 when the plugin subscribes to them behind an `isAdmin()` check, the pattern most plugins written for classic admin use. `isAdmin()` is still false while plugins initialise on an API request, so the template was missing from Add Page and its extra tabs never appeared. The API now calls those handlers itself, as it already did for `onAdminPageTypes`
+
+# v1.1.23
+## 11/20/2026
+
+1. [](#improved)
+    * Media listings report an image's `@2x`/`@3x` files in `retina` (e.g. `[2, 3]`), so Admin2 can show them [admin2#222](https://github.com/getgrav/grav-plugin-admin2/issues/222)
+1. [](#bugfix)
+    * Site media lists an image's `@2x`/`@3x` retina files as that one image, as page media does, and deleting the image deletes them too [admin2#222](https://github.com/getgrav/grav-plugin-admin2/issues/222)
+    * The Template select on a page's Advanced tab listed every template, ignoring the admin's "Hide page types" and "Hide module types" settings that Add Page already follows. It now offers the same list, and a page whose own template is hidden keeps it [admin#2244](https://github.com/getgrav/grav-plugin-admin/issues/2244)
+    * A copied page no longer answers to the original's addresses. The copy and the pages under it drop the `routes.default`, `routes.canonical` and `routes.aliases` they brought with them, which the original keeps. Thanks @theluckystrike [#27](https://github.com/getgrav/grav-plugin-api/issues/27) [#81](https://github.com/getgrav/grav-plugin-api/pull/81)
+
+# v1.1.22
+## 11/18/2026
+
+1. [](#bugfix)
+    * Page listings show each page's title in the language being viewed when its content file ends right after the closing `---` with no final newline. Such a header failed to read, and the listing took another language's file instead (an English page showed its German title in Admin2's page tree). A page shown in one language now only falls back to the languages Grav itself would use
+
+# v1.1.21
+## 11/18/2026
+
+1. [](#improved)
+    * `GET /gpm/plugins/{slug}` returns `admin_page` (`route` and `title`) when an enabled plugin has its own admin page, so Admin2's plugin settings screen can link to it
+    * `GET /systeminfo` reports the cache driver Grav is actually using (`cache.active`) and whether the configured one was unavailable and fell back to the file cache (`cache.fallback`), so Admin2 can show what `auto` picked and flag a broken Redis or Memcached setup [admin2#217](https://github.com/getgrav/grav-plugin-admin2/issues/217)
+1. [](#bugfix)
+    * Password reset and invitation links are built only from the parts of the base URL that passed the trusted-origin check (thanks @Ne0X-Z)
+    * The Changelog link for a plugin or theme with an update now includes the entries for the versions on offer, above the installed changelog, instead of stopping at the installed version [getgrav/grav#4410](https://github.com/getgrav/grav/issues/4410)
+
+# v1.1.20
+## 11/16/2026
+
+1. [](#bugfix)
+    * Saving part of a plugin's or theme's settings through `PATCH /config/plugins/{plugin}` or `/config/themes/{theme}` no longer drops the other keys of the same section: `{"magic_link":{"ttl":15}}` used to remove `magic_link.enabled`. Admin2 sends the whole form, so it wasn't affected
+
+# v1.1.19
+## 11/16/2026
+
+1. [](#new)
+    * Media metadata fields can have the type `pages`: a list of page routes, picked from the site's pages in Admin2 and stored as a YAML list in the `.meta.yaml` sidecar, so a file in a downloads folder can be tied to the pages that use it. Filter with `?filter=pages:/services` [#80](https://github.com/getgrav/grav-plugin-api/issues/80)
+    * `GET /admin-next/dashboard` answers the Admin2 dashboard's nine requests in one. Each part is its own endpoint's answer, with the same permission check
+1. [](#improved)
+    * `GET /admin-next/boot` also carries the environment list and the dashboard counts, which Admin2 needs on every screen, so each screen makes two fewer requests
+1. [](#bugfix)
+    * On hosts with PHP's `proc_open` disabled, the Scheduler can run jobs that call PHP, such as backups, from the admin; only command jobs are refused. Each job in `GET /scheduler/jobs` says whether it can run there (`runnable`). Needs Grav 2.2.30 [grav#4397](https://github.com/getgrav/grav/issues/4397)
+    * Plugin widgets, pages and fields in Admin2, and media thumbnails, are kept by the browser as intended instead of being checked with the server on every page load
+    * Deleting an image no longer also deletes `@Nx` files above Grav's retina limit, which are listed as media of their own [admin2#214](https://github.com/getgrav/grav-plugin-admin2/issues/214)
+    * Opening a page to edit it, and translating or syncing it, fires `onAdminObjectGet` as classic admin does, so plugins that keep part of a page's frontmatter in another file, such as Mega Frontmatter, can merge it back in for the editor
+
+# v1.1.18
+## 11/10/2026
+
+1. [](#new)
+    * The Page Groups picker in Admin2 has a Media column, so a group can be allowed or denied managing a page's media separately from editing it. Left unset, the group's Update setting decides, as before. Thanks @phmg701 [#79](https://github.com/getgrav/grav-plugin-api/pull/79)
+    * Pages include `unpublished_by`, the raw route of the parent page that unpublishes them through Grav 2.2.29's `cascade_unpublish` (null otherwise). `published` stays the page's own setting, so its toggle in Admin2 still shows what is in its frontmatter
+1. [](#bugfix)
+    * A backup job's switch on the Scheduler page and the Scheduled Backup switch on its backup profile are now the same setting: changing either one changes the other, and an old Enabled or Disabled entry for a backup job in `scheduler.yaml` is no longer shown and is removed when the scheduler or the backups are saved [grav#4397](https://github.com/getgrav/grav/issues/4397)
+    * The Page Access and Page Groups pickers in Admin2 are laid out like Admin2's other lists: each row's remove button is at the end of the row, one Add button sits below the list, and on phones the buttons move below the name instead of running off the screen
+    * A page whose folder name matches one of a page's API sub-resources, such as `languages`, `media`, `compare` or `neighbors`, can be opened, saved and deleted in Admin2 again. Requests for the page itself now carry `?resource=page`, so they no longer reach that sub-resource of the parent page [admin2#213](https://github.com/getgrav/grav-plugin-admin2/issues/213)
+
+# v1.1.17
+## 11/09/2026
+
+1. [](#improved)
+    * The bundled Cap captcha library is updated to 1.2.0, the same version the Form plugin ships, so both plugins load matching code on sites that use them together
+1. [](#bugfix)
+    * A solved login captcha can no longer be used on several login attempts sent at the same moment. Cap now keeps its records as files in `tmp/cap-api`, unless the site's cache is Redis or Memcached
+    * Wrong 2FA codes sent at the same moment are all counted before any is checked, so a burst can't get past the limit (needs Login 3.13.1)
+
+# v1.1.16
+## 11/07/2026
+
+1. [](#bugfix)
+    * Page Statistics no longer count requests nobody made: link-preview fetchers such as `facebookexternalhit` (which loads a page each time a shared link or ad is shown), AI fetchers like `ChatGPT-User` and `ClaudeBot`, uptime and monitoring services, and headless or auditing tools like HeadlessChrome and Lighthouse are now skipped along with `curl` and similar clients, while **Exclude Non-Browser Clients** is on. Facebook's and Instagram's in-app browsers are still counted as visitors
+
+# v1.1.15
+## 11/06/2026
+
+1. [](#new)
+    * A page's group permissions can grant media management on its own with the new `media` rule (letter `m`), so someone can upload and caption a page's images without being able to edit the page. Where a rule says nothing about media, the page's update rule still decides. Thanks @phmg701 [#77](https://github.com/getgrav/grav-plugin-api/issues/77) [#78](https://github.com/getgrav/grav-plugin-api/pull/78)
+1. [](#bugfix)
+    * Page media uploads and deletes no longer touch the page's own Markdown file or `frontmatter.yaml`; changing those needs the right to edit the page
+
+# v1.1.14
+## 11/05/2026
+
+1. [](#new)
+    * Admin Next web components from plugins and themes are now also served as public same-origin modules, so Admin2 can run under a strict Content-Security-Policy [admin2#212](https://github.com/getgrav/grav-plugin-admin2/issues/212)
+1. [](#bugfix)
+    * Adding your own media metadata field no longer takes alt, title, caption, description or tags out of the editor. The built-in fields stay unless a field with the same key sets the new **Hide from editor** option (`remove: true`) [#76](https://github.com/getgrav/grav-plugin-api/issues/76)
+    * Editing a page's group permissions in Admin2 no longer rewrites rules written as a map, such as `{ update: true, delete: false }`, into letters that grant different actions. Those rules are saved back as a map, keeping keys the C/R/U/D buttons don't show
+
+# v1.1.13
+## 11/05/2026
+
+1. [](#improved)
+    * [security] Changing the settings of the Login, Email, Git Sync and Admin2 plugins, and of Login and Email provider plugins, now needs an API super user, like the API plugin's own settings. A configuration editor without super-admin can still change other plugins' settings. Demo mode keeps these plugins read-only too. Thanks @rng70
+
+# v1.1.12
+## 11/04/2026
+
+1. [](#improved)
+    * [security] A user manager without super-admin (`api.users.write`) can only grant permissions their own account holds, through their own access or a group. Creating a user, editing a user's access and presetting an invitation's access all check it, so a manager can no longer give anyone, themselves included, `api.gpm.write`, `api.config.write` or anything else they don't have. Permissions the account already has are left alone when it's saved, including children of a blanket grant such as `api.pages: true`, and taking permissions away is always allowed
+    * `GET /blueprints/users/permissions` marks each permission `grantable`, so Admin2 can lock the toggles a user manager can't grant
+
+# v1.1.11
+## 11/03/2026
+
+1. [](#new)
+    * New **Show Password Form** setting (`login.show_password_form`) to hide the username and password form on the admin login screen, to offer only other login options such as single sign-on buttons. It only hides the form; password logins still work
+    * `GET /dashboard/popularity` takes a `range` of `7d`, `14d` (the default), `30d`, `90d` or `12m`, and returns a `range` block with the time frame's total and the total of the period of the same length before it (`null` when the history doesn't reach back that far). `12m` plots monthly totals. Chart points also carry an ISO `key`
+1. [](#improved)
+    * Page view history is kept for 365 days and 24 months by default (was 30 days and 12 months), so the dashboard can chart 90 days and 12 months and compare each with the period before. Change it with `popularity.history.daily` and `popularity.history.monthly`
+1. [](#bugfix)
+    * Fields inside a `type: conditional` field keep their own names, as in the form plugin, instead of being prefixed with the conditional's name, so Admin2 shows their saved values and saves them to the right key. A file field inside a conditional accepts uploads too ([#75](https://github.com/getgrav/grav-plugin-api/issues/75))
+    * Uploaded files (page media and blueprint file fields such as a theme logo) get the normal file permissions again instead of owner-only `0600`, which gave a 403 on hosts where the web server serves files as a different user than PHP ([#74](https://github.com/getgrav/grav-plugin-api/issues/74))
+    * `GET /admin/languages` needs only `api.access` instead of `api.system.read`, so every Admin2 user can pick from all the admin languages in their settings, not just English ([#73](https://github.com/getgrav/grav-plugin-api/issues/73))
+    * [security] A scoped API key is held to its own scopes when a page's permission rules apply: without `admin.super` in its scopes it can no longer override a page that denies an action, and changing a page's media checks the key's scopes rather than the account's
+
+# v1.1.10
+## 11/03/2026
+
+1. [](#new)
+    * The page list has an `editable=true` filter that shows only the pages you can edit, plus the folders that lead to them, for editors who only look after a few pages ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * Passkey sign-in for Admin2, with Login 3.12 or later on Grav 2 (`plugins.login.passkeys.enabled`): `GET /auth/passkey` says whether it is on, `POST /auth/passkey/options` and `POST /auth/passkey` sign in with a passkey alone (it is both factors, so no 2FA challenge) or finish a `requires_2fa` challenge in place of the code. Same token pair as `POST /auth/token`
+    * `/users/{username}/passkeys` lists, adds, renames and removes an account's passkeys. Adding and renaming are for your own account only and take the current password (or 2FA code); removing someone else's, for a lost device, takes `api.users.write`. The user resource now carries a `passkeys` count
+1. [](#improved)
+    * Page-level permissions now decide what the page list shows: pages your groups may not read or list are left out of the list, the tree and the page navigator, and the counts match. A folder you can't open still appears, marked `ancestor_only`, when there is a page inside it you can read, so you can still reach that page. Such a folder shows only its title and place in the tree, nothing else about it ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * Large page lists load faster for editors on sites with page-level permissions, as each page's rules are no longer read from disk for every row, and saving, creating, moving, copying, deleting or reordering a page no longer makes the next list rebuild them all (about 0.1 s on a 500-page site) ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * A single page's `permissions` now has a `media` entry: whether you can change that page's media. It can be true on a page with no rules where `update` is false, so Admin can keep the media panel working while the page's fields are read-only ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * With `editable=true`, a folder you can read but not edit that leads to pages you can edit is still marked `ancestor_only`, but now comes back as a full row so it can be opened read-only ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * `passkeys` and `webauthn_id` are never written through `PATCH /users/{username}` or `POST /users`, so a user editor can't plant a passkey on another account
+1. [](#bugfix)
+    * A parent page whose collection is ordered by `publish_date` or `unpublish_date` now lists its children in that order in the admin, instead of falling back to folder order ([admin2#208](https://github.com/getgrav/grav-plugin-admin2/issues/208))
+    * Dragging pages into a new order no longer gives a page the same number as a sibling you can't see: the server numbers against every page in the folder, and moves a hidden page along only when it has to. Reordering with a partial list keeps the pages you didn't list in their place, and an error from a reorder no longer names a folder you can't see: a page you can't see is treated as not there ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+    * On a page with page-level rules, changing its media (and file fields that save into its folder) now needs the right to update that page, so an editor who may only read the page can't change its images. Pages without rules work as before with `api.media.write` ([admin2#209](https://github.com/getgrav/grav-plugin-admin2/issues/209))
+
+# v1.1.9
+## 11/01/2026
+
+1. [](#new)
+    * `POST /reports/twig-content/trusted-partial` adds a theme or plugin template to `security.twig_sandbox.trusted_partials`, the fix for a page whose include of a partial shows its Twig as plain text since Grav 2.2.18. Super admins only, needs Grav 2.2.18 or later
+1. [](#improved)
+    * The Twig in Content report names the template each block happened in, and when it's a partial the page includes, offers trusting that partial instead of allowing what it uses (such as `raw`) for all page content. Blocks from partials the site now trusts drop out of the report
+    * The report's hints no longer suggest turning the Twig sandbox off, and say that an allowed filter or function is open to every page editor
+    * A page that keeps getting blocked is listed once in the Twig in Content report, instead of once per visit
+
+# v1.1.8
+## 10/31/2026
+
+1. [](#bugfix)
+    * JSON request bodies are now read once instead of twice, and with Grav 2.2.20 or later a body over the site's JSON limits gets a clear "Payload Too Large" error.
+
+# v1.1.7
+## 10/31/2026
+
+1. [](#bugfix)
+    * Deleting a user now removes the account when the site uses Flex accounts, instead of reporting success and leaving it in place.
+
+# v1.1.6
+## 10/31/2026
+
+1. [](#bugfix)
+    * [security] The security fixes below were found by Anthropic's OSS Scanner
+    * [security] Page dates that are too long are now ignored when preparing API responses.
+    * [security] Pages edited in demo mode now keep their safe rendering settings.
+    * [security] SVG upload checks now finish before files become publicly available.
+    * [security] Media descriptions must now be plain text.
+    * [security] Media renaming now keeps metadata and ordering files reserved for their intended use.
+    * [security] Two-factor sign-in attempts now have a separate limit for each account.
+    * [security] Saving an account that has changed elsewhere now returns a conflict response.
+    * [security] Saving unsupported settings now returns a validation error.
+    * [security] Account email addresses must be text, and existing invalid addresses can be corrected.
+    * [security] Disabled groups no longer grant API permissions.
+    * [security] First-run setup now refuses to replace an existing account.
+
+# v1.1.5
+## 10/30/2026
+
+1. [](#improved)
+    * Listing environments (`GET /system/environments`) needs only `api.access` instead of `api.system.read`, so Admin2 can show every user the right environment and hide its switcher when there's nothing to switch. It lists names only; creating and deleting environments keep their permissions
+2. [](#bugfix)
+    * A PNG or other image whose binary data happened to contain the text `<svg` was taken for SVG and saved as an empty file. Raster images are no longer sent through the SVG sanitizer, and an SVG upload the sanitizer empties is refused instead of saved as 0 bytes [#70](https://github.com/getgrav/grav-plugin-api/issues/70)
+    * Thumbnails of photos taken sideways or upside down (most phone photos) are now turned upright using their EXIF orientation, as the full image already is. Existing thumbnails are made again. Needs PHP's `exif` extension [#68](https://github.com/getgrav/grav-plugin-api/issues/68)
+
+# v1.1.4
+## 10/29/2026
+
+1. [](#bugfix)
+    * [security] Changing your own email address through the API (Admin2's account screen) now needs your current password, as changing your password does and as the Login plugin's profile form asks from 3.11.1, so whoever holds a signed-in session can't move the account to an address they control. An account with no password yet, and an admin changing someone else's address, aren't asked. A wrong password counts against the sign-in limits
+    * [security] Settings file fields can no longer upload into or delete from theme and plugin folders without config access, template folders and anything outside `user/` need super-admin access, and file names ending in a space or dot, or carrying control or invisible characters, are refused. Thanks @sagarbanwa
+
+# v1.1.3
+## 10/29/2026
+
+1. [](#new)
+    * Page records include `uuid`, the page folder's permanent id (Grav 2.2.15 page ids), or null when it has none, and a page copied with the copy action or a batch copy gets its own id instead of sharing the original's
+    * Several media files on one page can have the same details (title, alt text, tags and so on) written in a single request, the page counterpart of the site media batch route. Thanks to @phmg701 [#67](https://github.com/getgrav/grav-plugin-api/pull/67)
+    * **Undo a page delete**: a plugin can attach an undo to a delete by filling the new `undo` slot of `onApiPageDeleted` (`method`, `endpoint` relative to the API, optional `body` and `label`). `DELETE /pages/{route}` then answers `200` with `{"data": {"undo": {...}}}` instead of `204`, and Admin2 offers an Undo button on the delete toast. See "Undo a page delete" in the README
+    * A plugin that keeps deleted pages so they can be restored says so on the new `onApiPageDeleteInfo` event, and page records then carry `delete_recoverable: true`, so Admin2's delete confirmation can say the page can be restored instead of "This cannot be undone"
+    * A sidebar item can set `placement: footer` to show in Admin2's bottom group, above Settings, instead of among the plugin items
+
+# v1.1.2
+## 10/26/2026
+
+1. [](#bugfix)
+    * The Pages list shows a page's `template:` from its frontmatter instead of its file name, and filtering by template finds it [getgrav/grav-plugin-admin2#201](https://github.com/getgrav/grav-plugin-admin2/issues/201)
+    * Translating a page that sets `template:` in its frontmatter saves the translation under the page's own file name, and deleting that translation no longer removes the whole page folder
+    * Site media, icon sets and blueprint uploads work on Windows servers, where every request naming a file or folder was refused with a 422 [#66](https://github.com/getgrav/grav-plugin-api/issues/66)
+
+# v1.1.1
+## 10/25/2026
+
+1. [](#improved)
+    * A new `sidebarFolded` preference remembers, for each user, which plugin items in the Admin2 sidebar have their shortcuts folded away
+
+# v1.1.0
+## 10/23/2026
+
+1. [](#new)
+    * **Arrange the sidebar**: a new `sidebarLayout` preference holds the order of the Admin2 sidebar, the items hidden from it and the shortcuts picked under each plugin item, with a site default and an override for each user, like the other appearance preferences
+    * **Sidebar shortcuts**: a plugin's sidebar item can list `children`, screens of the plugin a user can star to show under it. The ones marked `default` show until the user picks their own, and each is checked against its own `authorize`
+2. [](#improved)
+    * [security] **Changing your own password needs the current one**: `PATCH /users/{username}` on your own account refuses a new `password` without a correct `current_password` (422), and wrong ones count toward the sign-in lockout (429). See "Changing your own password" in the README
+    * An account with no password yet (one made by a sign-in service) sets its first without a current one, and user records now say which accounts have a password with `has_password`
+    * Changing your own password with a JWT returns a fresh token pair in `meta.tokens`, so you stay signed in while every other token stops working
+    * A password change or reset also signs the account out of its other browsers and forgets its remember-me cookies (with Login 3.11.0), and a browser session from before the change can no longer use the API
+    * [security] Making a new 2FA secret for your own account while 2FA is on (`POST /users/{username}/2fa`) now takes the current `code`, and so does turning off your own 2FA when you also manage users, so a signed-in session alone can't drop the second factor; an admin resetting someone else's still needs none
+    * [security] Wrong 2FA codes sent to turn off or replace your own 2FA count toward the same limit as the sign-in challenge (429)
+3. [](#bugfix)
+    * [security] Exchanging one refresh token in several requests at once now yields a single new token pair, and the same holds for a 2FA challenge token. Thanks @yssoe
+    * [security] An invitation can only be accepted once, even when several accept requests arrive at the same moment, and creating or removing invites no longer writes back invites that were already used. Thanks @yssoe
+    * [security] Creating or revoking an API key while other keys are in use can no longer be overwritten by another request, so a revoked key stays revoked. Thanks @yssoe
+    * [security] Creating or copying a page now refuses a route segment of `.` or `..`, so the new page always gets its own folder
+
+# v1.0.57
+## 10/22/2026
+
+1. [](#new)
+    * **Icon sets for the `iconpicker` field**: a theme or plugin that draws its own icons registers them as a set on the new `onApiIconSets` event (SVG markup, IconSpec values, or a YAML file of them), and a blueprint field lists that set instead of Font Awesome with `icons: <set>`. The icons travel with the field as structured SVG data, never as markup. See "Icon sets for the `iconpicker` field" in the README
+2. [](#improved)
+    * **Admin branding honors an environment's own `admin-next.yaml`**: the sign-in card, logo and title are read through Grav's config, so a copy of `admin-next.yaml` in `user/env/<env>/config/` takes the place of the site's one for that environment (a local copy of a demo can name its own sign-ins, for example). Saving from the admin still writes `user/config/admin-next.yaml`
+    * The list of modular templates (`GET /blueprints/pages?modular=true`, and a module's Template select) names each type after the `title` of its own blueprint, instead of its file name made readable. Types with no blueprint title keep the file name
+3. [](#bugfix)
+    * Creating a module at the top level of the site is refused with a clear message: nothing draws a module without a modular page above it, so it only made a folder that never showed
+    * An icon set's `file` is read only when it is a `theme://`, `plugin://`, `user://`, `plugins://` or `themes://` URL for a `.yaml` or `.yml` file inside that stream's folders: plain and absolute paths, `..` segments and symlinks out of the folder are refused
+    * The top-level module refusal covers every way a module can land there: moving a page, renaming one to a `_` name, copying a module and reorganizing it to the top level of the site are refused with the same message as creating one, however the root or the order prefix is spelled
+
+# v1.0.56
+## 10/22/2026
+
+1. [](#bugfix)
+    * Opening a folder with thousands of pages in the admin's Tree or Columns view is now about five times faster and no longer runs out of memory once the cache is warm [getgrav/grav-plugin-admin2#200](https://github.com/getgrav/grav-plugin-admin2/issues/200)
+    * Duplicating a page that has a number in its folder name now numbers the copy too, so it keeps its place in the menu instead of disappearing from navigation [grav#4367](https://github.com/getgrav/grav/issues/4367)
+    * An API key whose ID happens to be all digits no longer fails with a server error on some requests, and new keys never get such an ID. Thanks @srameko and @sandymac [#64](https://github.com/getgrav/grav-plugin-api/issues/64)
+    * Updating a page that only exists in a non-default language now saves that translation when no language is given, the same one reading the page returns, instead of refusing the edit as changed or silently saving nothing
+
+# v1.0.55
+## 10/22/2026
+
+1. [](#new)
+    * Media metadata fields can now be a number (with an optional minimum and maximum), a date or a yes/no toggle, and any field can be marked required so a save can't leave it empty. Thanks @phmg701 [#63](https://github.com/getgrav/grav-plugin-api/pull/63)
+2. [](#improved)
+    * Saving metadata to several media files at once now checks the values first and refuses the whole batch when one is invalid, instead of reporting the same error for every file
+3. [](#bugfix)
+    * A page that only has a translation, and no file in the site's default language, now opens in the editor as that translation, so it can be deleted and its Translations card is right. Saving it in the missing language is refused instead of silently doing nothing [admin2#199](https://github.com/getgrav/grav-plugin-admin2/issues/199)
+
+# v1.0.54
+## 10/20/2026
+
+1. [](#new)
+    * Demo mode can now allow part of an area: create and edit pages but not delete them, upload media but not delete it, and so on, with `api.pages.create`, `api.pages.update`, `api.pages.delete`, `api.media.upload`, `api.media.update` and `api.media.delete`. The old `api.pages.write` and `api.media.write` still mean all three. Admin2 hides the actions that aren't allowed
+    * Demo accounts can now be allowed to change site, plugin or theme settings (`api.config.site`, `api.config.plugins`, `api.config.themes`). The system, security, media, scheduler and backups settings and the API, Admin, Login and Email plugin settings stay refused
+    * `demo.allow_routes` lets a demo account write to a plugin's own API routes, which are refused by default
+    * `bin/plugin api demo:status` shows what demo accounts may change, when the last and next reset are, and which files have changed since the baseline
+    * `demo.include_code` also restores `user/plugins` and `user/themes` on every reset, and `demo.extra_roots` adds more `user://` folders, such as `user://data` for what visitors do on the site itself
+2. [](#improved)
+    * Demo mode is read-only by default. It used to let demo accounts edit pages and media unless `demo.writable` was changed
+    * Pages a demo account saves show raw HTML as text (`demo.escape_html`, on by default), and a demo account can't save a page that runs Twig
+    * The scheduled demo reset now keeps the configured interval exactly. Intervals that don't divide an hour used to reset early, at the top of every hour
+    * A reset only restores the settings a demo account can change, so the owner's own later changes to other settings, the demo settings included, are kept. Settings saved in an environment folder are reset as well
+3. [](#bugfix)
+    * Demo accounts can sign in to Admin2 again. Every request that checked `api.access`, `GET /me` included, was refused as if it were a write
+    * A demo reset no longer rolls back `user/data/api` (API keys, the audit log and the demo's own baseline and safety copies), and leaves symlinked folders alone instead of replacing them with copies
+    * The API only answers at its own address (`/api/v1` by default). Any path starting with `/api` used to reach it, with the start cut off by length, so `/api/v2/users/x` and `/apixy/users/x` were both served as `/users/x`. That let requests past plugins that guard the API by its real address, and took over a site's own pages whose route starts with `/api`, such as `/apiary`
+
 # v1.0.53
 ## 10/19/2026
 

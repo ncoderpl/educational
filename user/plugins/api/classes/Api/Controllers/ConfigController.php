@@ -11,6 +11,7 @@ use Grav\Plugin\Api\Exceptions\ForbiddenException;
 use Grav\Plugin\Api\Exceptions\NotFoundException;
 use Grav\Plugin\Api\Exceptions\ValidationException;
 use Grav\Plugin\Api\Response\ApiResponse;
+use Grav\Plugin\Api\Services\BackupJobSwitch;
 use Grav\Plugin\Api\Services\ConfigDiffer;
 use Grav\Plugin\Api\Services\ConfigScopes;
 use Grav\Plugin\Api\Services\ConfigSecretMasker;
@@ -60,16 +61,6 @@ class ConfigController extends AbstractApiController
      * (GHSA-9wg2-prc3-vx89). Write-only gate; reads are intentionally left open.
      */
     private const SUPER_WRITE_SCOPES = ['system', 'security'];
-
-    /**
-     * Plugin config scopes (`plugins/<name>`) whose settings own the API's own
-     * security posture — auth toggles, the CORS allow-list, and rate limiting.
-     * Like SUPER_WRITE_SCOPES these stay readable to any config reader but may
-     * only be WRITTEN by an API super user: a non-super `api.config.write`
-     * caller must not be able to disable rate limiting or widen CORS for the
-     * whole platform through PATCH /config/plugins/api (GHSA-4pqv-2qj5-38fp).
-     */
-    private const SUPER_WRITE_PLUGIN_SCOPES = ['api'];
 
     /**
      * GET /config - List available configuration sections.
@@ -146,7 +137,7 @@ class ConfigController extends AbstractApiController
         // Mask secret values (passwords, API keys, tokens) before the config
         // leaves the server. Applies to every caller, not just demo mode — a
         // plain api.config.read must not expose SMTP passwords or licence keys.
-        $body = ConfigSecretMasker::mask($this->effectiveConfig($scope, $targetEnv), $this->loadBlueprint($scope));
+        $body = ConfigSecretMasker::mask($this->viewConfig($scope, $targetEnv), $this->loadBlueprint($scope));
 
         return $this->respondWithEtag($body, 200, [], $etag, $meta);
     }
@@ -247,7 +238,7 @@ class ConfigController extends AbstractApiController
         $etag = $this->generateEtag($this->configEtagBasis($scope, $targetEnv));
         $meta = $this->overrideMeta($scope, $targetEnv) + ['reverted' => $changed];
         return $this->respondWithEtag(
-            ConfigSecretMasker::mask($effective, $this->loadBlueprint($scope)),
+            ConfigSecretMasker::mask($this->viewConfig($scope, $targetEnv, $effective), $this->loadBlueprint($scope)),
             200,
             $tags,
             $etag,
@@ -318,19 +309,7 @@ class ConfigController extends AbstractApiController
         // Load the blueprint and apply field-type filtering (e.g., commalist → array)
         $blueprint = $this->loadBlueprint($scope);
 
-        // Merge provided values with existing config. Prefer Grav's
-        // blueprint-aware merge — it REPLACES map values at blueprint-defined
-        // leaf fields instead of deep-merging them, which is what we want for
-        // e.g. `type: file` fields whose keys are file paths: when the user
-        // removes a file the client drops that key, and a blind deep-merge
-        // would revive it from $existing. Fall back to our list-aware
-        // mergePatch only when no blueprint is available (rare — mostly test
-        // fixtures); plain array_replace_recursive would corrupt YAML lists.
-        if ($blueprint !== null && is_array($existing)) {
-            $merged = $blueprint->mergeData($existing, $body);
-        } else {
-            $merged = is_array($existing) ? $this->mergePatch($existing, $body) : $body;
-        }
+        $merged = $this->mergeUpdate($scope, $existing, $body, $blueprint);
 
         // Restore any masked secret that round-tripped back unchanged. show()
         // returns secrets as a sentinel (ConfigSecretMasker), and the form posts
@@ -374,6 +353,13 @@ class ConfigController extends AbstractApiController
         // Extract (potentially modified) data back from the Data object
         $merged = $obj->toArray();
 
+        // A backup job's on/off switch is its profile's `schedule` flag. The
+        // Scheduler page's switch for it arrives as a `scheduler.status` entry:
+        // move it onto the profile and never store it (grav#4397).
+        if ($scope === 'scheduler') {
+            $merged = $this->moveBackupSwitches($body['status'] ?? null, $merged, $targetEnv);
+        }
+
         // Update in-memory config
         $this->config->set($configKey, $merged);
 
@@ -383,6 +369,12 @@ class ConfigController extends AbstractApiController
 
         $this->fireAdminEvent('onAdminAfterSave', ['object' => $obj]);
         $this->fireEvent('onApiConfigUpdated', ['scope' => $scope, 'data' => $merged]);
+
+        // Saving the backups drops any stale Scheduler entry for their jobs, so
+        // the profile's Scheduled Backup switch is the only state left.
+        if ($scope === 'backups') {
+            $this->dropStaleBackupEntries((array) ($merged['profiles'] ?? []), $targetEnv);
+        }
 
         // Emit invalidations — plugin config changes also invalidate the plugins list.
         $tags = ['config:update:' . $scope];
@@ -399,12 +391,70 @@ class ConfigController extends AbstractApiController
         $etag = $this->generateEtag($this->configEtagBasis($scope, $targetEnv));
         $meta = $this->overrideMeta($scope, $targetEnv);
         return $this->respondWithEtag(
-            ConfigSecretMasker::mask($this->effectiveConfig($scope, $targetEnv), $blueprint),
+            ConfigSecretMasker::mask($this->viewConfig($scope, $targetEnv), $blueprint),
             200,
             $tags,
             $etag,
             $meta
         );
+    }
+
+    /**
+     * The config a client sees for a scope: the effective config, minus the
+     * `scheduler.status` entries for backup jobs, whose switch is the backup
+     * profile's `schedule` flag (see BackupJobSwitch).
+     *
+     * @param array<mixed>|null $effective already-resolved effective config
+     * @return array<mixed>
+     */
+    private function viewConfig(string $scope, ?string $targetEnv, ?array $effective = null): array
+    {
+        $effective ??= $this->effectiveConfig($scope, $targetEnv);
+        if ($scope !== 'scheduler') {
+            return $effective;
+        }
+
+        $backups = $this->effectiveConfig('backups', $targetEnv);
+
+        return BackupJobSwitch::withoutBackupEntries($effective, (array) ($backups['profiles'] ?? []));
+    }
+
+    /**
+     * Copy the backup jobs' entries in a submitted `scheduler.status` onto the
+     * backup profiles (saving the backups config when one changed), and return
+     * the scheduler config without them.
+     *
+     * @param array<mixed> $scheduler merged scheduler config about to be saved
+     * @return array<mixed>
+     */
+    private function moveBackupSwitches(mixed $status, array $scheduler, ?string $targetEnv): array
+    {
+        $backups = $this->effectiveConfig('backups', $targetEnv);
+        $profiles = (array) ($backups['profiles'] ?? []);
+
+        [$profiles, $changed] = BackupJobSwitch::applyToProfiles($status, $profiles);
+        if ($changed) {
+            $backups['profiles'] = $profiles;
+            $this->configStore()->save('backups', $backups, $targetEnv);
+            $this->fireEvent('onApiConfigUpdated', ['scope' => 'backups', 'data' => $backups]);
+        }
+
+        return BackupJobSwitch::withoutBackupEntries($scheduler, $profiles);
+    }
+
+    /**
+     * Remove `scheduler.status` entries for backup jobs from the scheduler
+     * config of the target, if it has any.
+     *
+     * @param array<mixed> $profiles `backups.profiles` as just saved
+     */
+    private function dropStaleBackupEntries(array $profiles, ?string $targetEnv): void
+    {
+        $scheduler = $this->effectiveConfig('scheduler', $targetEnv);
+        $clean = BackupJobSwitch::withoutBackupEntries($scheduler, $profiles);
+        if ($clean !== $scheduler) {
+            $this->configStore()->save('scheduler', $clean, $targetEnv);
+        }
     }
 
     /**
@@ -500,6 +550,36 @@ class ConfigController extends AbstractApiController
     }
 
     /**
+     * Merge provided values with existing config. Prefer Grav's blueprint-aware
+     * merge: it REPLACES map values at blueprint-defined leaf fields instead of
+     * deep-merging them, which is what we want for e.g. `type: file` fields
+     * whose keys are file paths: when the user removes a file the client drops
+     * that key, and a blind deep-merge would revive it from $existing. Fall
+     * back to our list-aware mergePatch only when no blueprint is available
+     * (rare, mostly test fixtures); plain array_replace_recursive would corrupt
+     * YAML lists.
+     *
+     * The rules come from the blueprint the form is built from: loadBlueprint()
+     * gets an empty schema for a plugin or theme (the `blueprints://` stream
+     * doesn't carry their blueprints.yaml), and with no rules every nested
+     * block is replaced, so a PATCH of `magic_link.ttl` dropped
+     * `magic_link.enabled`.
+     *
+     * @param array<mixed>|mixed $existing
+     * @param array<mixed> $body
+     * @return array<mixed>
+     */
+    private function mergeUpdate(string $scope, mixed $existing, array $body, ?\Grav\Common\Data\Blueprint $blueprint): array
+    {
+        $blueprint = (new ConfigDiffer($this->grav))->blueprintFor($scope) ?? $blueprint;
+        if ($blueprint !== null && is_array($existing)) {
+            return $blueprint->mergeData($existing, $body);
+        }
+
+        return is_array($existing) ? $this->mergePatch($existing, $body) : $body;
+    }
+
+    /**
      * Load the blueprint for the given config scope.
      *
      * Blueprints define field types (e.g., commalist) that determine how
@@ -551,13 +631,10 @@ class ConfigController extends AbstractApiController
             return;
         }
 
-        // A security-bearing plugin scope (e.g. plugins/api owns CORS, auth and
-        // rate-limit settings) is write-gated to API super users, mirroring the
-        // core SUPER_WRITE_SCOPES treatment (GHSA-4pqv-2qj5-38fp).
-        $isSuperWritePlugin = str_starts_with($scope, 'plugins/')
-            && in_array(substr($scope, 8), self::SUPER_WRITE_PLUGIN_SCOPES, true);
-
-        if ((in_array($scope, self::SUPER_WRITE_SCOPES, true) || $isSuperWritePlugin)
+        // Plugins whose settings hand out authority or run commands (api,
+        // login, email, git-sync, ...) are write-gated to API super users,
+        // like the core SUPER_WRITE_SCOPES. See ConfigScopes::isSuperWritePlugin().
+        if ((in_array($scope, self::SUPER_WRITE_SCOPES, true) || ConfigScopes::isSuperWritePlugin($scope))
             && !$this->isSuperWithinScope($request)) {
             throw new ForbiddenException(
                 "Configuration scope '{$scope}' can only be modified by an API super user."
