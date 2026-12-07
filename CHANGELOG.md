@@ -1,3 +1,36 @@
+# v2.2.40
+## 12/05/2026
+
+1. [](#bugfix)
+    * On a multi-language site, pages loaded in a language (the Admin2 page list, translated pages on the frontend) are served from the object cache again instead of being read from disk on every request, which made big folders several times slower. Thanks @slalabs [#4442](https://github.com/getgrav/grav/issues/4442)
+    * Self-upgrade on Windows no longer leaves the site without `bin/gpm`. The upgrade replaced the whole `bin` folder, and Windows only marks the running `bin/gpm` for deletion, so the new copy never arrived while the upgrade still reported success. `bin` is now updated file by file in place, and a missing `bin/grav`, `bin/gpm` or `bin/plugin` afterwards is reported as an error. Thanks @roybaum [#4443](https://github.com/getgrav/grav/issues/4443)
+    * A URL with a trailing slash below a file, such as `/index.php/de/` from an old Joomla or WordPress link, redirects again on hosts that set `open_basedir`, instead of returning an empty 500. Thanks @apxwn [#4441](https://github.com/getgrav/grav/issues/4441)
+
+# v2.2.39
+## 12/05/2026
+
+1. [](#bugfix)
+    * `config.environment` (and `$grav['setup']->environment`) is the host name again on a site with no `user/env/<host>` folder. Since 2.2.18 it was an internal cache name such as `@33e80688`, which broke templates and plugins that check the host to tell production from staging, for example to load analytics only on the live site. Hosts without an environment folder still share one set of compiled cache files, now named by the new `Setup::cacheKey()`
+
+# v2.2.38
+## 12/04/2026
+
+1. [](#security)
+    * Twig in page content can read a page's header and page fields through `value()`, but no longer its raw source (`value('content')`, `value('frontmatter')`) or a Flex page's other stored properties. Thanks @manus-pi
+2. [](#improved)
+    * Markdown output keeps the page date as written: `2025-01-04` stays a date, `2025-01-04 10:35` becomes an ISO 8601 time with the site's timezone, and a page with no `date` in its header no longer gets its file's modified date. A new `onMarkdownOutputFrontmatter` event lets a site add fields such as an `updated` date. Thanks @carstenfeller [#4439](https://github.com/getgrav/grav/issues/4439)
+3. [](#bugfix)
+    * `GRAV.YES` and `GRAV.NO` are translated again when PHP has the yaml extension, so form emails show "Yes" (or "Ja", "Oui") instead of `GRAV.YES` for a ticked checkbox. Single-language files such as `system/languages/en.yaml` now get the same check for `YES:` / `NO:` keys as every other YAML file. Thanks @nerdyjan [#4440](https://github.com/getgrav/grav/issues/4440)
+
+# v2.2.37
+## 12/03/2026
+
+1. [](#bugfix)
+    * Signed-in users stay signed in on pages served with an accounts folder of their own, such as a sub-site with its own accounts. The check for a deleted account (2.2.34) looked the account up in the accounts folder of the request, didn't find it there, and signed the session out. It now checks the account file the session's account was read from, and an account under the same username in another accounts folder is no longer taken for the session's account
+    * Responsive images list each file in `srcset` at the width it actually has. With `resize()` before or after `derivatives()`, or with `@2x` files and a resize, the widths came from the original image, so a browser could pick a 320px file for a 640px slot. The list is also sorted by width, with one file per width [#4438](https://github.com/getgrav/grav/issues/4438)
+    * When the lazy page index can't be used because PHP has no `pdo_sqlite` (and the database-yetisql plugin isn't installed), Grav logs a warning saying so and what to install, instead of silently loading the full pages cache on every request. The `lazy_index` comment in `system.yaml` no longer says a YetiSQL fallback ships with Grav [#4436](https://github.com/getgrav/grav/issues/4436)
+    * Building the page index takes about a fifth less memory on large sites, since each page no longer keeps extra copies of its taxonomy and process settings [#4437](https://github.com/getgrav/grav/issues/4437)
+
 # v2.2.36
 ## 11/30/2026
 

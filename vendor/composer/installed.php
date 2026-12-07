@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'getgrav/grav',
-        'pretty_version' => '2.2.36',
-        'version' => '2.2.36.0',
-        'reference' => 'ab57c4c23ec5011f7e693e42368332336f79603c',
+        'pretty_version' => '2.2.40',
+        'version' => '2.2.40.0',
+        'reference' => '34815ebff5bdbda0e85ba24bab4daaa7cdc9595d',
         'type' => 'project',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -110,9 +110,9 @@
             'dev_requirement' => false,
         ),
         'getgrav/grav' => array(
-            'pretty_version' => '2.2.36',
-            'version' => '2.2.36.0',
-            'reference' => 'ab57c4c23ec5011f7e693e42368332336f79603c',
+            'pretty_version' => '2.2.40',
+            'version' => '2.2.40.0',
+            'reference' => '34815ebff5bdbda0e85ba24bab4daaa7cdc9595d',
             'type' => 'project',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),

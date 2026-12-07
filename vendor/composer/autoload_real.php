@@ -35,7 +35,7 @@ class ComposerAutoloaderInit91c4570dd1637b5f82fad3da69e78cad
         require __DIR__ . '/autoload_static.php';
         call_user_func(\Composer\Autoload\ComposerStaticInit91c4570dd1637b5f82fad3da69e78cad::getInitializer($loader));
 
-        $loader->setApcuPrefix('b74281b9e92e76e45734');
+        $loader->setApcuPrefix('9359f766d1f6bd473fbc');
         $loader->register(true);
 
         $filesToLoad = \Composer\Autoload\ComposerStaticInit91c4570dd1637b5f82fad3da69e78cad::$files;
