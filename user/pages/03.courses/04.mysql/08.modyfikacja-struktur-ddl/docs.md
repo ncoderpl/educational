@@ -1,6 +1,4 @@
 ---
-autoseo:
-    enabled: 1
 title: 'Modyfikacja struktur DDL'
 ---
 
