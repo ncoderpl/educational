@@ -15,6 +15,8 @@ access:
 
 [MySQL-typy-danych.pptx](media://prezentacje/mysql/MySQL-typy-danych.pptx)
 
+[Modyfikacja struktur DDL i indeksowanie w MySQL.pptx](<media://prezentacje/mysql/Modyfikacja struktur DDL i indeksowanie w MySQL.pptx>)
+
 ## SSO
 [Lekcja 6 - nfs acl posix](media://prezentacje/sso/prezentacja-nfs-posix-acl.pptx)
 
