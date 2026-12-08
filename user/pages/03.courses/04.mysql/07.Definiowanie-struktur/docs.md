@@ -10,7 +10,7 @@ Język **DDL** (*Data Definition Language*) umożliwia deklaratywne opisywanie p
 
 Każda instrukcja tworząca obiekty schematu (`CREATE DATABASE`, `CREATE TABLE`, `CREATE TEMPORARY TABLE`) wymusza w MySQL **niejawne zatwierdzenie bieżącej transakcji** (*implicit commit*), co ma istotne znaczenie przy projektowaniu migracji schematu oraz skryptów inicjalizacyjnych.
 
-![Architektura tworzenia bazy danych i tabeli w MySQL InnoDB](g2,png)
+![Architektura tworzenia bazy danych i tabeli w MySQL InnoDB](g2.png)
 
 ## 2. Instrukcja `CREATE DATABASE` (oraz `CREATE SCHEMA`)
 
