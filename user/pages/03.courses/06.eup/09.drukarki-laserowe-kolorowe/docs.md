@@ -4,6 +4,7 @@ title: 'Drukarki laserowe kolorowe'
 
 # Drukarki laserowe kolorowe – architektura, układ optyczny i proces druku elektrofotograficznego
 
+## Karta pracy
 [Karta pracy - pobieranie](karta-pracy-drukarki-laserowe-kolorowe.docx)
 
 ## 1. Podstawy druku kolorowego: Przestrzeń barw CMYK i rastryzacja
